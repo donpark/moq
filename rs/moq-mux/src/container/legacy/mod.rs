@@ -118,6 +118,11 @@ impl Audio {
 			hang::catalog::AudioCodec::AAC(aac) if aac.profile == 2 => Packets::Fixed { samples: 1024, rate },
 			// Layer II codes 1152 samples per frame.
 			hang::catalog::AudioCodec::Mp2 => Packets::Fixed { samples: 1152, rate },
+			// LiquidCodec codes one 80 ms frame per packet.
+			hang::catalog::AudioCodec::Liquid => Packets::Fixed {
+				samples: rate.checked_mul(2)? / 25,
+				rate,
+			},
 			hang::catalog::AudioCodec::Pcm => Packets::Pcm {
 				frame_bytes: config.channel_count.checked_mul(4).filter(|bytes| *bytes > 0)?,
 				rate,
