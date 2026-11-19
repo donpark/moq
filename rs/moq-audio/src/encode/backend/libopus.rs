@@ -66,6 +66,14 @@ impl Libopus {
 			.set_signal(signal)
 			.map_err(|err| opus::error(err, "set signal"))?;
 		encoder.set_dtx(dtx).map_err(|err| opus::error(err, "set DTX"))?;
+		if config.fec {
+			encoder
+				.set_inband_fec(true)
+				.map_err(|err| opus::error(err, "set in-band FEC"))?;
+			encoder
+				.set_packet_loss_perc(DRED_EXPECTED_LOSS)
+				.map_err(|err| opus::error(err, "set expected packet loss"))?;
+		}
 		if let Some(dred) = config.dred {
 			// In 10 ms units. libopus sizes the redundancy it can afford from the loss it
 			// expects, and spends none at a loss of zero.
