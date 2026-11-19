@@ -101,6 +101,7 @@ pub mod encode;
 	allow(dead_code, reason = "only capture runs a filter chain")
 )]
 pub mod filter;
+pub mod external;
 
 #[cfg(feature = "playback")]
 pub mod playback;

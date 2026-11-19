@@ -28,6 +28,7 @@ mod audiotoolbox;
 mod libopus;
 #[cfg(target_os = "windows")]
 mod mediafoundation;
+mod liquid;
 mod pcm;
 mod symphonia;
 
@@ -127,6 +128,11 @@ const SOFTWARE: &[Candidate] = &[
 		name: pcm::NAME,
 		supports: |config| matches!(config.codec, AudioCodec::Pcm),
 		open: pcm::Pcm::open,
+	},
+	Candidate {
+		name: liquid::NAME,
+		supports: |config| matches!(config.codec, AudioCodec::Liquid),
+		open: liquid::Liquid::open,
 	},
 	// Claims every AAC profile and refuses at open what it can't decode: the
 	// profile that matters is the description's, which the catalog string can
