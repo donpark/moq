@@ -28,6 +28,7 @@ mod conformance;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod audiotoolbox;
 mod libopus;
+mod liquid;
 #[cfg(target_os = "windows")]
 mod mediafoundation;
 mod oxideav;
@@ -138,6 +139,12 @@ const SOFTWARE: &[Candidate] = &[
 		supports: |config| matches!(config.codec, AudioCodec::Pcm),
 		configured: |config| pcm::Pcm::configuration(config).is_ok(),
 		open: pcm::Pcm::open,
+	},
+	Candidate {
+		name: liquid::NAME,
+		supports: |config| matches!(config.codec, AudioCodec::Liquid),
+		configured: |config| liquid::Liquid::configured(config).is_ok(),
+		open: liquid::Liquid::open,
 	},
 	Candidate {
 		name: symphonia::NAME,

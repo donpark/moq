@@ -21,6 +21,7 @@ use crate::Error;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod audiotoolbox;
 mod libopus;
+mod liquid;
 #[cfg(target_os = "windows")]
 mod mediafoundation;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
@@ -114,6 +115,11 @@ const SOFTWARE: &[Candidate] = &[
 		name: pcm::NAME,
 		codecs: &[Codec::Pcm],
 		open: pcm::Pcm::open,
+	},
+	Candidate {
+		name: liquid::NAME,
+		codecs: &[Codec::Liquid],
+		open: liquid::Liquid::open,
 	},
 ];
 

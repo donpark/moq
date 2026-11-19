@@ -105,6 +105,7 @@ pub mod bus;
 pub mod capture;
 pub mod decode;
 pub mod encode;
+pub mod external;
 #[cfg(feature = "filter")]
 pub mod filter;
 
