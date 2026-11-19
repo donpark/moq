@@ -578,6 +578,44 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// With in-band FEC on the encoder, a single lost packet is rebuilt from the copy the next
+	/// packet carries, closer to what it decodes to than concealment.
+	#[test]
+	fn opus_fec_rebuilds_a_lost_packet_from_the_next() {
+		let mut config = crate::encode::Config::new(48_000, Layout::Mono);
+		config.kind = Some(crate::encode::Kind::Voice);
+		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(32_000));
+		config.fec = true;
+		let mut encoder = crate::encode::Encoder::new(&config).unwrap();
+		let frames = encoder.frame_size();
+		let pcm = vowel(frames * 60);
+		let packets: Vec<_> = pcm
+			.chunks_exact(frames)
+			.map(|chunk| crate::single(encoder.encode_all(chunk).unwrap()).payload)
+			.collect();
+		let catalog = encoder.catalog();
+		let mut reference = Decoder::new(&catalog, &Config::default()).unwrap();
+		let decoded: Vec<Vec<f32>> = packets
+			.iter()
+			.map(|packet| samples(reference.decode_all(packet).unwrap()).concat())
+			.collect();
+
+		let lost = 40;
+		let rebuild = |use_next: bool| {
+			let mut decoder = Decoder::new(&catalog, &Config::default()).unwrap();
+			for packet in &packets[..lost] {
+				decoder.decode_all(packet).unwrap();
+			}
+			let rebuilt = decoder.recover(use_next.then_some(&packets[lost + 1][..]), 1).unwrap();
+			let out = samples(decoder.ready().unwrap()).concat();
+			(rebuilt, correlation(&out, &decoded[lost]))
+		};
+		let (rebuilt, close) = rebuild(true);
+		let (concealed, far) = rebuild(false);
+		assert!(rebuilt && !concealed);
+		assert!(close > far, "FEC {close} is no closer than concealment {far}");
+	}
+
 	fn rms(samples: &[f32]) -> f32 {
 		(samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
 	}
