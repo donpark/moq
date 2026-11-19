@@ -10,13 +10,13 @@ use opusic_sys::{
 	OPUS_ALLOC_FAIL, OPUS_APPLICATION_AUDIO, OPUS_APPLICATION_VOIP, OPUS_AUTO, OPUS_BAD_ARG, OPUS_BUFFER_TOO_SMALL,
 	OPUS_GET_BITRATE_REQUEST, OPUS_GET_IN_DTX_REQUEST, OPUS_GET_LOOKAHEAD_REQUEST, OPUS_INVALID_PACKET,
 	OPUS_INVALID_STATE, OPUS_RESET_STATE, OPUS_SET_BITRATE_REQUEST, OPUS_SET_DRED_DURATION_REQUEST,
-	OPUS_SET_DTX_REQUEST, OPUS_SET_GAIN_REQUEST, OPUS_SET_PACKET_LOSS_PERC_REQUEST, OPUS_SET_SIGNAL_REQUEST,
-	OPUS_SIGNAL_MUSIC, OPUS_SIGNAL_VOICE, OPUS_UNIMPLEMENTED, OpusDRED, OpusDREDDecoder, OpusDecoder, OpusEncoder,
-	OpusMSDecoder, opus_decode_float, opus_decoder_create, opus_decoder_ctl, opus_decoder_destroy,
-	opus_decoder_dred_decode_float, opus_dred_alloc, opus_dred_decoder_create, opus_dred_decoder_destroy,
-	opus_dred_free, opus_dred_parse, opus_encode_float, opus_encoder_create, opus_encoder_ctl, opus_encoder_destroy,
-	opus_multistream_decode_float, opus_multistream_decoder_create, opus_multistream_decoder_ctl,
-	opus_multistream_decoder_destroy,
+	OPUS_SET_DTX_REQUEST, OPUS_SET_GAIN_REQUEST, OPUS_SET_INBAND_FEC_REQUEST, OPUS_SET_PACKET_LOSS_PERC_REQUEST,
+	OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_MUSIC, OPUS_SIGNAL_VOICE, OPUS_UNIMPLEMENTED, OpusDRED, OpusDREDDecoder,
+	OpusDecoder, OpusEncoder, OpusMSDecoder, opus_decode_float, opus_decoder_create, opus_decoder_ctl,
+	opus_decoder_destroy, opus_decoder_dred_decode_float, opus_dred_alloc, opus_dred_decoder_create,
+	opus_dred_decoder_destroy, opus_dred_free, opus_dred_parse, opus_encode_float, opus_encoder_create,
+	opus_encoder_ctl, opus_encoder_destroy, opus_multistream_decode_float, opus_multistream_decoder_create,
+	opus_multistream_decoder_ctl, opus_multistream_decoder_destroy,
 };
 #[cfg(test)]
 use opusic_sys::{OPUS_GET_APPLICATION_REQUEST, OPUS_GET_DTX_REQUEST, OPUS_GET_SIGNAL_REQUEST};
@@ -212,6 +212,12 @@ impl Encoder {
 	/// 0 (none) to 100. libopus spends none while it expects no loss.
 	pub fn set_dred_duration(&mut self, units: i32) -> Result<(), Error> {
 		self.set(OPUS_SET_DRED_DURATION_REQUEST, units)
+	}
+
+	/// Turn in-band forward error correction (LBRR) on or off: when on, each packet carries
+	/// a low-rate copy of the one before it, which libopus writes only while it expects loss.
+	pub fn set_inband_fec(&mut self, fec: bool) -> Result<(), Error> {
+		self.set(OPUS_SET_INBAND_FEC_REQUEST, fec.into())
 	}
 
 	/// Expect `percent` packet loss, which sizes the redundancy libopus spends bits on.
