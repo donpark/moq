@@ -15,7 +15,7 @@ pub(super) const NAME: &str = "libopus";
 const MAX_FRAME_MS: usize = 120;
 
 pub(super) struct Libopus {
-	inner: kopus::Decoder,
+	inner: crate::libopus::Decoder,
 	layout: Layout,
 	/// For each canonical channel, the Vorbis-order channel it comes from, when they differ.
 	reorder: Option<&'static [usize]>,
@@ -46,13 +46,13 @@ impl Libopus {
 
 		let (mapping, layout, reorder) = match &head.mapping {
 			None => {
-				let mapping = kopus::Mapping::family0(opus::validate_channels(channel_count)?)
+				let mapping = crate::libopus::Mapping::family0(opus::validate_channels(channel_count)?)
 					.map_err(|err| opus::error(err, "create"))?;
 				(mapping, Layout::from_channels(channel_count)?, None)
 			}
 			Some(mapping) if mapping.family() == 1 => {
 				let (layout, reorder) = vorbis(channel_count)?;
-				let mapping = kopus::Mapping {
+				let mapping = crate::libopus::Mapping {
 					streams: mapping.streams(),
 					coupled: mapping.coupled(),
 					table: mapping.table().to_vec(),
@@ -67,7 +67,8 @@ impl Libopus {
 			}
 		};
 
-		let mut inner = kopus::Decoder::new(opus::DECODE_RATE, &mapping).map_err(|err| opus::error(err, "create"))?;
+		let mut inner =
+			crate::libopus::Decoder::new(opus::DECODE_RATE, &mapping).map_err(|err| opus::error(err, "create"))?;
 		// Same Q7.8 dB units as OpusHead, and it survives a reset.
 		inner
 			.set_gain(head.output_gain)
@@ -270,7 +271,10 @@ mod tests {
 			.collect();
 		let mut encoders: Vec<_> = inputs
 			.iter()
-			.map(|input| kopus::Encoder::new(RATE as u32, input.len() as u8, kopus::Application::Audio).unwrap())
+			.map(|input| {
+				crate::libopus::Encoder::new(RATE as u32, input.len() as u8, crate::libopus::Application::Audio)
+					.unwrap()
+			})
 			.collect();
 
 		let packets = (0..PACKETS)

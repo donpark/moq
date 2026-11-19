@@ -742,7 +742,7 @@ mod tests {
 			assert_eq!(enc.frame_size(), samples);
 
 			let packet = crate::single(enc.encode_all(&vec![0.0f32; samples]).unwrap());
-			let coded = kopus::packet::samples_per_frame(&packet.payload, 48_000);
+			let coded = crate::libopus::packet::samples_per_frame(&packet.payload, 48_000);
 			assert_eq!(coded, Some(samples), "{millis} ms packet");
 		}
 	}

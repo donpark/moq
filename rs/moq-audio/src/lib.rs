@@ -67,6 +67,7 @@ mod frame;
 mod jitter;
 mod layout;
 mod level;
+mod libopus;
 mod opus;
 mod pcm;
 mod resample;
