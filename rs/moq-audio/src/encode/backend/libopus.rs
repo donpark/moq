@@ -28,6 +28,9 @@ pub(super) struct Libopus {
 	dtx: bool,
 }
 
+/// The loss, in percent, an encoder sending DRED tells libopus to expect.
+const DRED_EXPECTED_LOSS: i32 = 10;
+
 impl Libopus {
 	/// Opens at the config's rate and layout, which the front end has already
 	/// checked against what Opus codes.
@@ -63,6 +66,17 @@ impl Libopus {
 			.set_signal(signal)
 			.map_err(|err| opus::error(err, "set signal"))?;
 		encoder.set_dtx(dtx).map_err(|err| opus::error(err, "set DTX"))?;
+		if let Some(dred) = config.dred {
+			// In 10 ms units. libopus sizes the redundancy it can afford from the loss it
+			// expects, and spends none at a loss of zero.
+			let units = dred.as_millis().div_ceil(10).clamp(1, 100) as i32;
+			encoder
+				.set_dred_duration(units)
+				.map_err(|err| opus::error(err, "set DRED duration"))?;
+			encoder
+				.set_packet_loss_perc(DRED_EXPECTED_LOSS)
+				.map_err(|err| opus::error(err, "set expected packet loss"))?;
+		}
 		backend.bitrate = encoder.bitrate().map_err(|err| opus::error(err, "get bitrate"))?.into();
 		backend.lookahead = encoder.lookahead().map_err(|err| opus::error(err, "get lookahead"))?;
 

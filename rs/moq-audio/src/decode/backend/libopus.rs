@@ -1,13 +1,15 @@
 //! Opus through libopus, the software decoder for every host.
 //!
-//! Every stream goes through the multistream decoder, which is also how a
-//! family 0 (mono/stereo) stream decodes: one stream, coupled when stereo.
+//! Family 0 (mono/stereo) decodes through the plain Opus decoder, which is what
+//! recovery needs: in-band FEC and deep redundancy (DRED) decode on the same
+//! state, so a rebuilt packet keeps prediction continuity. Family 1 (surround)
+//! decodes through the multistream decoder, which has neither, so it only conceals.
 
 use std::collections::VecDeque;
 
 use super::Backend;
 use crate::decode::Decoded;
-use crate::{Error, Layout, opus};
+use crate::{Error, Layout, libopus, opus};
 
 pub(super) const NAME: &str = "libopus";
 
@@ -15,7 +17,7 @@ pub(super) const NAME: &str = "libopus";
 const MAX_FRAME_MS: usize = 120;
 
 pub(super) struct Libopus {
-	inner: crate::libopus::Decoder,
+	inner: libopus::Decoder,
 	layout: Layout,
 	/// For each canonical channel, the Vorbis-order channel it comes from, when they differ.
 	reorder: Option<&'static [usize]>,
@@ -46,13 +48,13 @@ impl Libopus {
 
 		let (mapping, layout, reorder) = match &head.mapping {
 			None => {
-				let mapping = crate::libopus::Mapping::family0(opus::validate_channels(channel_count)?)
+				let mapping = libopus::Mapping::family0(opus::validate_channels(channel_count)?)
 					.map_err(|err| opus::error(err, "create"))?;
 				(mapping, Layout::from_channels(channel_count)?, None)
 			}
 			Some(mapping) if mapping.family() == 1 => {
 				let (layout, reorder) = vorbis(channel_count)?;
-				let mapping = crate::libopus::Mapping {
+				let mapping = libopus::Mapping {
 					streams: mapping.streams(),
 					coupled: mapping.coupled(),
 					table: mapping.table().to_vec(),
@@ -67,8 +69,7 @@ impl Libopus {
 			}
 		};
 
-		let mut inner =
-			crate::libopus::Decoder::new(opus::DECODE_RATE, &mapping).map_err(|err| opus::error(err, "create"))?;
+		let mut inner = libopus::Decoder::new(opus::DECODE_RATE, &mapping).map_err(|err| opus::error(err, "create"))?;
 		// Same Q7.8 dB units as OpusHead, and it survives a reset.
 		inner
 			.set_gain(head.output_gain)
@@ -85,6 +86,29 @@ impl Libopus {
 			in_dtx: false,
 			ready: VecDeque::new(),
 		}))
+	}
+}
+
+impl Libopus {
+	/// Reorder, label, and queue the `samples` frames decoded into `out` for `packet`
+	/// (empty for audio made up for a lost one).
+	fn ready(&mut self, packet: &[u8], samples: usize, mut out: Vec<f32>) {
+		let channels = self.layout.channels() as usize;
+		out.truncate(samples * channels);
+
+		if let Some(order) = self.reorder {
+			let mut vorbis = [0.0f32; 8];
+			for frame in out.chunks_exact_mut(channels) {
+				vorbis[..channels].copy_from_slice(frame);
+				for (sample, &from) in frame.iter_mut().zip(order) {
+					*sample = vorbis[from];
+				}
+			}
+		}
+
+		let activity = opus::multistream_activity(packet, self.streams, self.in_dtx);
+		self.in_dtx = activity.is_dtx();
+		self.ready.push_back(Decoded { samples: out, activity });
 	}
 }
 
@@ -140,22 +164,49 @@ impl Backend for Libopus {
 		if !packet.is_empty() {
 			self.last_frame_size = Some(samples);
 		}
-		out.truncate(samples * channels);
-
-		if let Some(order) = self.reorder {
-			let mut vorbis = [0.0f32; 8];
-			for frame in out.chunks_exact_mut(channels) {
-				vorbis[..channels].copy_from_slice(frame);
-				for (sample, &from) in frame.iter_mut().zip(order) {
-					*sample = vorbis[from];
-				}
-			}
-		}
-
-		let activity = opus::multistream_activity(packet, self.streams, self.in_dtx);
-		self.in_dtx = activity.is_dtx();
-		self.ready.push_back(Decoded { samples: out, activity });
+		self.ready(packet, samples, out);
 		Ok(())
+	}
+
+	/// Mono and stereo rebuild a lost packet from the next packet's in-band FEC or deep
+	/// redundancy, when the encoder sent them. Off unless the consumer asks, since an
+	/// encoder sends neither by default.
+	fn recovery(&self) -> Option<crate::decode::Recovery> {
+		self.inner.redundancy().then(|| {
+			crate::decode::Recovery::new(
+				std::time::Duration::from_millis(20),
+				std::time::Duration::from_secs(1),
+				false,
+			)
+		})
+	}
+
+	/// The best source first, in `opus_demo`'s order: the next packet's in-band copy for the
+	/// packet right before it, then its deep redundancy that far back, then concealment.
+	fn recover(&mut self, next: Option<&[u8]>, frames_to_next: usize) -> Result<bool, Error> {
+		let channels = self.layout.channels() as usize;
+		let frame_size = self.last_frame_size.ok_or_else(|| {
+			Error::Decode("opus packet lost before any packet decoded, so no length to conceal".into())
+		})?;
+		let mut out = vec![0.0f32; frame_size * channels];
+		let next = next.filter(|packet| !packet.is_empty());
+		let rebuilt = match next {
+			Some(packet) if frames_to_next == 1 && self.inner.redundancy() && libopus::packet::has_lbrr(packet) => {
+				Some(self.inner.decode_fec(packet, &mut out))
+			}
+			Some(packet) => self
+				.inner
+				.decode_dred(packet, frames_to_next * frame_size, &mut out)
+				.transpose(),
+			None => None,
+		};
+		let (samples, rebuilt) = match rebuilt {
+			Some(samples) => (samples, true),
+			None => (self.inner.decode_float(&[], &mut out), false),
+		};
+		let samples = samples.map_err(opus::decode_error)?;
+		self.ready(&[], samples, out);
+		Ok(rebuilt)
 	}
 
 	fn receive(&mut self) -> Result<Option<Decoded>, Error> {

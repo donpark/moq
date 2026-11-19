@@ -9,10 +9,14 @@
 use opusic_sys::{
 	OPUS_ALLOC_FAIL, OPUS_APPLICATION_AUDIO, OPUS_APPLICATION_VOIP, OPUS_AUTO, OPUS_BAD_ARG, OPUS_BUFFER_TOO_SMALL,
 	OPUS_GET_BITRATE_REQUEST, OPUS_GET_IN_DTX_REQUEST, OPUS_GET_LOOKAHEAD_REQUEST, OPUS_INVALID_PACKET,
-	OPUS_INVALID_STATE, OPUS_RESET_STATE, OPUS_SET_BITRATE_REQUEST, OPUS_SET_DTX_REQUEST, OPUS_SET_GAIN_REQUEST,
-	OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_MUSIC, OPUS_SIGNAL_VOICE, OPUS_UNIMPLEMENTED, OpusEncoder, OpusMSDecoder,
-	opus_encode_float, opus_encoder_create, opus_encoder_ctl, opus_encoder_destroy, opus_multistream_decode_float,
-	opus_multistream_decoder_create, opus_multistream_decoder_ctl, opus_multistream_decoder_destroy,
+	OPUS_INVALID_STATE, OPUS_RESET_STATE, OPUS_SET_BITRATE_REQUEST, OPUS_SET_DRED_DURATION_REQUEST,
+	OPUS_SET_DTX_REQUEST, OPUS_SET_GAIN_REQUEST, OPUS_SET_PACKET_LOSS_PERC_REQUEST, OPUS_SET_SIGNAL_REQUEST,
+	OPUS_SIGNAL_MUSIC, OPUS_SIGNAL_VOICE, OPUS_UNIMPLEMENTED, OpusDRED, OpusDREDDecoder, OpusDecoder, OpusEncoder,
+	OpusMSDecoder, opus_decode_float, opus_decoder_create, opus_decoder_ctl, opus_decoder_destroy,
+	opus_decoder_dred_decode_float, opus_dred_alloc, opus_dred_decoder_create, opus_dred_decoder_destroy,
+	opus_dred_free, opus_dred_parse, opus_encode_float, opus_encoder_create, opus_encoder_ctl, opus_encoder_destroy,
+	opus_multistream_decode_float, opus_multistream_decoder_create, opus_multistream_decoder_ctl,
+	opus_multistream_decoder_destroy,
 };
 #[cfg(test)]
 use opusic_sys::{OPUS_GET_APPLICATION_REQUEST, OPUS_GET_DTX_REQUEST, OPUS_GET_SIGNAL_REQUEST};
@@ -204,6 +208,17 @@ impl Encoder {
 		self.set(OPUS_SET_DTX_REQUEST, dtx.into())
 	}
 
+	/// Send deep redundancy (DRED) for `units` of 10 ms of the audio before each packet,
+	/// 0 (none) to 100. libopus spends none while it expects no loss.
+	pub fn set_dred_duration(&mut self, units: i32) -> Result<(), Error> {
+		self.set(OPUS_SET_DRED_DURATION_REQUEST, units)
+	}
+
+	/// Expect `percent` packet loss, which sizes the redundancy libopus spends bits on.
+	pub fn set_packet_loss_perc(&mut self, percent: i32) -> Result<(), Error> {
+		self.set(OPUS_SET_PACKET_LOSS_PERC_REQUEST, percent)
+	}
+
 	/// Whether the last packet encoded was discontinuous transmission.
 	pub fn in_dtx(&self) -> Result<bool, Error> {
 		Ok(self.get(OPUS_GET_IN_DTX_REQUEST)? != 0)
@@ -276,9 +291,73 @@ impl Mapping {
 	}
 }
 
+/// The decoder behind a [`Decoder`]: the plain one for family 0, which in-band FEC and
+/// deep redundancy decode on, the multistream one for every other mapping.
+enum Inner {
+	One(*mut OpusDecoder),
+	Many(*mut OpusMSDecoder),
+}
+
+/// A deep redundancy (DRED) parse, kept for the packet it came from, so a burst parses the
+/// packet after it once rather than once per lost packet.
+struct Dred {
+	decoder: *mut OpusDREDDecoder,
+	state: *mut OpusDRED,
+	/// The packet the parse came from.
+	from: Vec<u8>,
+	/// How far back the parse reaches, in samples before `from` starts.
+	reach: usize,
+}
+
+impl Dred {
+	fn new() -> Result<Self, Error> {
+		let mut err = 0;
+		// SAFETY: `err` is a valid out-pointer; the decoder is checked below.
+		let decoder = unsafe { opus_dred_decoder_create(&mut err) };
+		Error::check(err)?;
+		if decoder.is_null() {
+			return Err(Error::AllocFail);
+		}
+		// SAFETY: `err` is a valid out-pointer; the state is checked below.
+		let state = unsafe { opus_dred_alloc(&mut err) };
+		if err < 0 || state.is_null() {
+			// SAFETY: `decoder` is live and owned here alone.
+			unsafe { opus_dred_decoder_destroy(decoder) };
+			return Err(if err < 0 {
+				Error::from_code(err)
+			} else {
+				Error::AllocFail
+			});
+		}
+		Ok(Self {
+			decoder,
+			state,
+			from: Vec::new(),
+			reach: 0,
+		})
+	}
+}
+
+impl Drop for Dred {
+	fn drop(&mut self) {
+		// SAFETY: both are live and owned by this parse alone.
+		unsafe {
+			opus_dred_free(self.state);
+			opus_dred_decoder_destroy(self.decoder);
+		}
+	}
+}
+
 /// An Opus decoder for any channel mapping, mono and stereo included.
+///
+/// A family 0 mapping (one stream, coupled when stereo) decodes through the plain decoder,
+/// which also rebuilds a lost packet from the next one's in-band FEC or deep redundancy
+/// (see [`redundancy`](Self::redundancy)); the multistream decoder has neither.
 pub(crate) struct Decoder {
-	inner: *mut OpusMSDecoder,
+	inner: Inner,
+	/// The DRED parse, from the first one asked for on.
+	dred: Option<Dred>,
+	sample_rate: i32,
 	channels: usize,
 }
 
@@ -292,33 +371,58 @@ impl Decoder {
 		let sample_rate = i32::try_from(sample_rate).map_err(|_| Error::BadArg)?;
 		let channels = i32::try_from(mapping.table.len()).map_err(|_| Error::BadArg)?;
 		let mut err = 0;
-		// SAFETY: libopus reads `channels` entries of the table, all of it, and
-		// `err` is a valid out-pointer.
-		let inner = unsafe {
-			opus_multistream_decoder_create(
-				sample_rate,
-				channels,
-				mapping.streams.into(),
-				mapping.coupled.into(),
-				mapping.table.as_ptr(),
-				&mut err,
-			)
+		let inner = if Mapping::family0(mapping.table.len() as u8).as_ref() == Ok(mapping) {
+			// SAFETY: `err` is a valid out-pointer; libopus validates every other argument.
+			let inner = unsafe { opus_decoder_create(sample_rate, channels, &mut err) };
+			Error::check(err)?;
+			if inner.is_null() {
+				return Err(Error::AllocFail);
+			}
+			Inner::One(inner)
+		} else {
+			// SAFETY: libopus reads `channels` entries of the table, all of it, and
+			// `err` is a valid out-pointer.
+			let inner = unsafe {
+				opus_multistream_decoder_create(
+					sample_rate,
+					channels,
+					mapping.streams.into(),
+					mapping.coupled.into(),
+					mapping.table.as_ptr(),
+					&mut err,
+				)
+			};
+			Error::check(err)?;
+			if inner.is_null() {
+				return Err(Error::AllocFail);
+			}
+			Inner::Many(inner)
 		};
-		Error::check(err)?;
-		if inner.is_null() {
-			return Err(Error::AllocFail);
-		}
 		Ok(Self {
 			inner,
+			dred: None,
+			sample_rate,
 			channels: mapping.table.len(),
 		})
+	}
+
+	/// Whether this decoder rebuilds a lost packet from a later one's in-band FEC or deep
+	/// redundancy: a family 0 mapping does, any other only conceals.
+	pub fn redundancy(&self) -> bool {
+		matches!(self.inner, Inner::One(_))
 	}
 
 	/// Scale the output by `gain` in Q7.8 dB (1/256 dB), as an OpusHead's output gain is.
 	/// Resets keep it.
 	pub fn set_gain(&mut self, gain: i16) -> Result<(), Error> {
+		let gain = i32::from(gain);
 		// SAFETY: `inner` is live and OPUS_SET_GAIN takes one i32.
-		Error::check(unsafe { opus_multistream_decoder_ctl(self.inner, OPUS_SET_GAIN_REQUEST, i32::from(gain)) })?;
+		Error::check(unsafe {
+			match self.inner {
+				Inner::One(dec) => opus_decoder_ctl(dec, OPUS_SET_GAIN_REQUEST, gain),
+				Inner::Many(dec) => opus_multistream_decoder_ctl(dec, OPUS_SET_GAIN_REQUEST, gain),
+			}
+		})?;
 		Ok(())
 	}
 
@@ -329,20 +433,97 @@ impl Decoder {
 	/// gap takes several calls, each advancing by the count returned. Otherwise
 	/// `pcm` must hold the whole packet, up to 120 ms.
 	pub fn decode_float(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+		self.decode(packet, pcm, false)
+	}
+
+	/// Rebuild the packet lost right before `packet` from the in-band FEC copy it carries
+	/// (see [`packet::has_lbrr`]) into interleaved `pcm`, which holds exactly the lost
+	/// packet's duration, returning the samples per channel written. Without a copy, or on
+	/// a decoder without [`redundancy`](Self::redundancy), the loss is concealed.
+	pub fn decode_fec(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+		self.decode(packet, pcm, true)
+	}
+
+	fn decode(&mut self, packet: &[u8], pcm: &mut [f32], fec: bool) -> Result<usize, Error> {
 		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
-		let frame_size = i32::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
+		// The multistream decoder conceals at most 120 ms per call; the plain one would
+		// conceal any length, so it is held to the same.
+		let max = self.sample_rate as usize / 25 * 3;
+		let frame_size = i32::try_from((pcm.len() / self.channels).min(max)).map_err(|_| Error::BadArg)?;
 		// SAFETY: `inner` is live, libopus reads at most `len` bytes of `packet`
 		// (none when it is empty) and writes at most `frame_size * channels`
 		// samples, within `pcm`.
-		let samples =
-			unsafe { opus_multistream_decode_float(self.inner, packet.as_ptr(), len, pcm.as_mut_ptr(), frame_size, 0) };
+		let samples = unsafe {
+			match self.inner {
+				Inner::One(dec) => {
+					opus_decode_float(dec, packet.as_ptr(), len, pcm.as_mut_ptr(), frame_size, fec.into())
+				}
+				Inner::Many(dec) => {
+					opus_multistream_decode_float(dec, packet.as_ptr(), len, pcm.as_mut_ptr(), frame_size, fec.into())
+				}
+			}
+		};
 		Ok(Error::check(samples)? as usize)
+	}
+
+	/// Rebuild the audio `offset` samples per channel before `packet` starts from the deep
+	/// redundancy (DRED) it carries, into interleaved `pcm`, which holds the lost packet's
+	/// duration. Returns the samples per channel written, or `None` when `packet` carries
+	/// none that far back or this decoder has no [`redundancy`](Self::redundancy).
+	pub fn decode_dred(&mut self, packet: &[u8], offset: usize, pcm: &mut [f32]) -> Result<Option<usize>, Error> {
+		let Inner::One(dec) = self.inner else {
+			return Ok(None);
+		};
+		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
+		let frame_size = i32::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
+		let dred = match &mut self.dred {
+			Some(dred) => dred,
+			dred @ None => dred.insert(Dred::new()?),
+		};
+		if dred.from != packet {
+			let mut end = 0;
+			// SAFETY: the DRED states are live and exclusively owned, and libopus reads at
+			// most `len` bytes of `packet`. The most it parses is a second, whatever depth is
+			// needed: libopus decodes latents in batches sized off it, so asking for exactly
+			// the depth decodes only about half of it.
+			let reach = unsafe {
+				opus_dred_parse(
+					dred.decoder,
+					dred.state,
+					packet.as_ptr(),
+					len,
+					self.sample_rate,
+					self.sample_rate,
+					&mut end,
+					0,
+				)
+			};
+			// A failed parse must not pass for the packet's.
+			dred.from.clear();
+			dred.reach = Error::check(reach)? as usize;
+			dred.from.extend_from_slice(packet);
+		}
+		let Ok(offset) = i32::try_from(offset) else {
+			return Ok(None);
+		};
+		if offset as usize > dred.reach {
+			return Ok(None);
+		}
+		// SAFETY: the decoder and the parse are live, and libopus writes at most
+		// `frame_size * channels` samples, within `pcm`.
+		let samples = unsafe { opus_decoder_dred_decode_float(dec, dred.state, offset, pcm.as_mut_ptr(), frame_size) };
+		Ok(Some(Error::check(samples)? as usize))
 	}
 
 	/// Forget all history, as if newly created, keeping the gain.
 	pub fn reset(&mut self) -> Result<(), Error> {
 		// SAFETY: `inner` is live and OPUS_RESET_STATE takes no arguments.
-		Error::check(unsafe { opus_multistream_decoder_ctl(self.inner, OPUS_RESET_STATE) })?;
+		Error::check(unsafe {
+			match self.inner {
+				Inner::One(dec) => opus_decoder_ctl(dec, OPUS_RESET_STATE),
+				Inner::Many(dec) => opus_multistream_decoder_ctl(dec, OPUS_RESET_STATE),
+			}
+		})?;
 		Ok(())
 	}
 }
@@ -350,7 +531,12 @@ impl Decoder {
 impl Drop for Decoder {
 	fn drop(&mut self) {
 		// SAFETY: `inner` is live and nothing else aliases it.
-		unsafe { opus_multistream_decoder_destroy(self.inner) };
+		unsafe {
+			match self.inner {
+				Inner::One(dec) => opus_decoder_destroy(dec),
+				Inner::Many(dec) => opus_multistream_decoder_destroy(dec),
+			}
+		}
 	}
 }
 
@@ -370,6 +556,15 @@ pub(crate) mod packet {
 		// SAFETY: libopus reads only the TOC byte.
 		let samples = unsafe { opus_packet_get_samples_per_frame(toc, sample_rate as i32) };
 		usize::try_from(samples).ok()
+	}
+
+	/// Whether `packet` carries an in-band FEC (LBRR) copy of the packet before it.
+	pub fn has_lbrr(packet: &[u8]) -> bool {
+		let Ok(len) = i32::try_from(packet.len()) else {
+			return false;
+		};
+		// SAFETY: libopus reads at most `len` bytes of `packet`.
+		unsafe { opusic_sys::opus_packet_has_lbrr(packet.as_ptr(), len) > 0 }
 	}
 
 	/// The coded size in bytes of each of `packet`'s frames, its padding parsed off.

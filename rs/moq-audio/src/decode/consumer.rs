@@ -11,6 +11,7 @@ use bytes::Bytes;
 
 use super::backpressure::{self, Backpressure};
 use super::decoder::{Config, Decoder};
+use super::recovery::{Losses, Recovery};
 use crate::jitter::{self, Target};
 use crate::resample::{Remix, Resampler};
 use crate::{Activity, Error, Format, Frame, Layout};
@@ -38,7 +39,9 @@ pub enum Read {
 	///
 	/// A codec that conceals loss (Opus) fills up to the first 100 ms of the
 	/// loss with [`Read::Frame`]s first, so the gap covers only the rest, and a shorter loss
-	/// reads as no gap at all. A loss across a declared [`Read::End`] is never concealed.
+	/// reads as no gap at all. A consumer that recovers (see [`Options::recover`]) bridges a
+	/// loss up to the codec's [`Recovery::max_burst`] instead. A loss across a declared
+	/// [`Read::End`] is never concealed.
 	///
 	/// The span is an upper bound, and `timestamp` is in the scale of the frame that follows.
 	#[non_exhaustive]
@@ -123,6 +126,16 @@ pub struct Options {
 	/// congestion: higher is sent first. Defaults to hang's `PRIORITY.audio`;
 	/// [`Consumer::set_priority`] moves it while running.
 	pub priority: i8,
+	/// Rebuild lost packets the codec can, from the redundancy later packets carry, rather
+	/// than only conceal the first 100 ms of a loss and report the rest as a [`Read::Gap`].
+	/// `None` (the default) leaves it to the codec: LiquidCodec recovers, Opus does not.
+	/// `Some(true)` on a codec without [`Decoder::recovery`] changes nothing.
+	///
+	/// A recovering consumer holds at least the codec's [`Recovery::lookahead`] of playout
+	/// delay, fills a hole up to [`Recovery::max_burst`] with rebuilt or concealed audio once
+	/// the packet after it arrives, and counts what it filled in [`Consumer::losses`]. A
+	/// longer hole is concealed and gapped as without recovery.
+	pub recover: Option<bool>,
 }
 
 impl Default for Options {
@@ -134,6 +147,7 @@ impl Default for Options {
 			estimate: true,
 			start: Start::default(),
 			priority: hang::catalog::PRIORITY.audio,
+			recover: None,
 		}
 	}
 }
@@ -224,6 +238,13 @@ pub struct Consumer {
 	frame: Duration,
 	/// The group of the latest end read, until a later group or a loss arrives.
 	declared: Option<u64>,
+	/// How the codec recovers lost packets, when this consumer recovers.
+	recovery: Option<Recovery>,
+	/// A loss the container reported, held until the packet after it shows whether
+	/// recovery bridges it.
+	deferred: Option<(moq_net::Timestamp, Duration)>,
+	/// What recovery filled in so far.
+	losses: Losses,
 }
 
 struct ActivitySpan {
@@ -266,7 +287,13 @@ impl Consumer {
 
 		let name = name.into();
 		let warmup = catalog.warmup.unwrap_or_default().min(moq_mux::container::DELAY_MAX);
-		let target = Target::new(options.delay.min.unwrap_or_default(), options.estimate, catalog.jitter);
+		let recovery = decoder
+			.recovery()
+			.filter(|recovery| options.recover.unwrap_or(recovery.by_default));
+		// A recovering codec needs the packet after a loss before the lost one plays.
+		let min = options.delay.min.unwrap_or_default();
+		let min = recovery.map_or(min, |recovery| min.max(recovery.lookahead));
+		let target = Target::new(min, options.estimate, catalog.jitter);
 		// The subscription states the playout delay as its min from the start, the estimate's cold
 		// start included, so a live join reaches back by it (see `next`).
 		let stated = from_millis(target.millis());
@@ -357,6 +384,9 @@ impl Consumer {
 			boundary: None,
 			frame: Duration::ZERO,
 			declared: None,
+			recovery,
+			deferred: None,
+			losses: Losses::default(),
 		})
 	}
 
@@ -453,6 +483,13 @@ impl Consumer {
 		self.arrived
 	}
 
+	/// What loss recovery filled in so far: packets rebuilt from later ones, packets
+	/// concealed, and holes too long to bridge. All zero unless this consumer recovers
+	/// (see [`Options::recover`]).
+	pub fn losses(&self) -> Losses {
+		self.losses
+	}
+
 	/// Read decoded PCM or a track boundary, or `None` when the track ends.
 	///
 	/// [`Frame::activity`] reports whether the packet these samples came from
@@ -487,33 +524,20 @@ impl Consumer {
 					// carries no media.
 					(frame, first && self.track.is_skipped(0..group))
 				}
+				// A recovering codec may bridge the loss once the packet after it arrives,
+				// so it waits for that packet before it becomes a gap.
+				Some(Encoded::Gap { timestamp, duration })
+					if self.recovery.is_some() && self.end.is_none() && self.next_start.is_some() =>
+				{
+					self.started = true;
+					self.deferred.get_or_insert((timestamp, duration));
+					continue;
+				}
 				// Behind whatever the resampler held from before the loss.
 				Some(Encoded::Gap { timestamp, duration }) => {
 					self.started = true;
-					let resume = resume(timestamp, duration)?;
-					// Groups lost past a declared end were the fresh encoder's, so the packet
-					// after them still comes from it, and decodes as its first, unprimed: a wire
-					// before lite-07 names the run the publisher skipped across its silence a
-					// drop, so after every pause this gap is that silence, not lost media, and
-					// stays silent rather than concealed.
-					let fresh = self.end.is_some();
-					// Lost media continues the codec's history as far as it conceals, and only
-					// the rest is a hole.
-					let timestamp = match self.conceal(resume)? {
-						Some(end) if !discontinuous(end, resume)? => continue,
-						Some(end) => earlier(end.convert(resume.scale().ok_or(moq_net::TimeOverflow)?)?, resume),
-						None => timestamp,
-					};
-					self.boundary = Some(Duration::try_from(timestamp)?);
-					self.restart()?;
-					self.warmup_pending = !self.warmup.is_zero();
-					if fresh {
-						self.fresh_encoder();
-					}
-					self.ready.push_back(Read::Gap {
-						timestamp,
-						duration: resume.checked_sub(timestamp)?.try_into()?,
-					});
+					self.flush_deferred()?;
+					self.lose(timestamp, duration)?;
 					continue;
 				}
 				// The resampler keeps running: the stopped encoder's final packets follow in
@@ -521,6 +545,7 @@ impl Consumer {
 				// after the end, starting before it, once a fresh encoder or the track's end
 				// drains it.
 				Some(Encoded::End { group, end }) => {
+					self.flush_deferred()?;
 					self.boundary = Some(Duration::try_from(end)?);
 					self.end = Some(end);
 					self.end_group = group;
@@ -529,7 +554,13 @@ impl Consumer {
 					self.ready.push_back(Read::End { end });
 					continue;
 				}
-				None => return Ok(self.flush()?.map(Read::Frame)),
+				None => {
+					if self.deferred.is_some() {
+						self.flush_deferred()?;
+						continue;
+					}
+					return Ok(self.flush()?.map(Read::Frame));
+				}
 			};
 
 			let timestamp = mux_frame.timestamp;
@@ -541,13 +572,20 @@ impl Consumer {
 			// Skipped once an end marker arrives, because from there the terminal
 			// phase reconstructs each batch's time from the marker rather than
 			// reading it off the packet, so there is nothing left to compare.
+			//
+			// A loss held for recovery is this same hole, which the packet now measures.
+			self.deferred = None;
 			if self.end.is_none()
 				&& let Some(next) = self.next_start
 				&& discontinuous(next, timestamp)?
+				&& !self.bridge(next, timestamp, &mux_frame.payload)?
 			{
 				// A hole is lost media, concealed as far as the codec can.
 				let next = self.conceal(timestamp)?.unwrap_or(next);
 				if discontinuous(next, timestamp)? {
+					if self.recovery.is_some() {
+						self.losses.gaps += 1;
+					}
 					if let Some(frame) = self.gap()? {
 						self.ready.push_back(Read::Frame(frame));
 					}
@@ -594,17 +632,113 @@ impl Consumer {
 		for packet in 0..packets {
 			self.decode(&[], advance(start, packet * samples, rate)?, false)?;
 		}
+		if self.recovery.is_some() {
+			self.losses.concealed += packets as u64;
+		}
 		let end = advance(start, packets * samples, rate)?;
 		self.next_start = Some(end);
 		Ok(Some(end))
 	}
 
+	/// Handle a loss the container reported, from `timestamp` for `duration`: conceal what the
+	/// codec can, and report the rest as a [`Read::Gap`] that starts a new timeline.
+	fn lose(&mut self, timestamp: moq_net::Timestamp, duration: Duration) -> Result<(), Error> {
+		let resume = resume(timestamp, duration)?;
+		// Groups lost past a declared end were the fresh encoder's, so the packet
+		// after them still comes from it, and decodes as its first, unprimed: a wire
+		// before lite-07 names the run the publisher skipped across its silence a
+		// drop, so after every pause this gap is that silence, not lost media, and
+		// stays silent rather than concealed.
+		let fresh = self.end.is_some();
+		// Lost media continues the codec's history as far as it conceals, and only
+		// the rest is a hole.
+		let timestamp = match self.conceal(resume)? {
+			Some(end) if !discontinuous(end, resume)? => return Ok(()),
+			Some(end) => earlier(end.convert(resume.scale().ok_or(moq_net::TimeOverflow)?)?, resume),
+			None => timestamp,
+		};
+		if self.recovery.is_some() {
+			self.losses.gaps += 1;
+		}
+		self.boundary = Some(Duration::try_from(timestamp)?);
+		self.restart()?;
+		self.warmup_pending = !self.warmup.is_zero();
+		if fresh {
+			self.fresh_encoder();
+		}
+		self.ready.push_back(Read::Gap {
+			timestamp,
+			duration: resume.checked_sub(timestamp)?.try_into()?,
+		});
+		Ok(())
+	}
+
+	/// Handle a loss held for recovery as any other, when something other than the packet
+	/// after it came next.
+	fn flush_deferred(&mut self) -> Result<(), Error> {
+		match self.deferred.take() {
+			Some((timestamp, duration)) => self.lose(timestamp, duration),
+			None => Ok(()),
+		}
+	}
+
+	/// Fill the hole between `next`, where the timeline should have continued, and the
+	/// packet at `timestamp` with recovered audio, when this consumer recovers and the hole
+	/// is short enough. Returns whether it did, leaving the timeline continuous.
+	fn bridge(
+		&mut self,
+		next: moq_net::Timestamp,
+		timestamp: moq_net::Timestamp,
+		packet: &[u8],
+	) -> Result<bool, Error> {
+		let Some(recovery) = self.recovery else {
+			return Ok(false);
+		};
+		let next = next.convert(timestamp.scale().ok_or(moq_net::TimeOverflow)?)?;
+		// An overlap, or no packet length to count the hole in yet.
+		if timestamp <= next || self.frame.is_zero() {
+			return Ok(false);
+		}
+		let hole = Duration::try_from(timestamp.checked_sub(next)?)?;
+		if hole > recovery.max_burst + self.frame / 2 {
+			return Ok(false);
+		}
+		let lost = (hole.as_secs_f64() / self.frame.as_secs_f64()).round() as usize;
+		if lost == 0 {
+			return Ok(false);
+		}
+		for missing in 0..lost {
+			let at = self.next_start.unwrap_or(next);
+			let delay = self.decoder.delay_remaining();
+			let rebuilt = self.decoder.recover(Some(packet), lost - missing)?;
+			self.place(true, at, delay, false)?;
+			match rebuilt {
+				true => self.losses.recovered += 1,
+				false => self.losses.concealed += 1,
+			}
+		}
+		Ok(true)
+	}
+
 	/// Decode one packet, an empty one concealing a lost packet, and queue its output.
 	fn decode(&mut self, payload: &[u8], timestamp: moq_net::Timestamp, track_start: bool) -> Result<(), Error> {
-		let rate = self.decoder.sample_rate();
-		let epoch = *self.epoch.get_or_insert(timestamp);
 		let delay = self.decoder.delay_remaining();
 		self.decoder.decode(payload)?;
+		self.place(payload.is_empty(), timestamp, delay, track_start)
+	}
+
+	/// Place the one output the decoder readied for the packet at `timestamp`, which had
+	/// `delay` frames of codec delay left to trim before it: resample, label, and queue it.
+	/// A `lost` packet's audio was made up (concealed or rebuilt) rather than decoded.
+	fn place(
+		&mut self,
+		lost: bool,
+		timestamp: moq_net::Timestamp,
+		delay: usize,
+		track_start: bool,
+	) -> Result<(), Error> {
+		let rate = self.decoder.sample_rate();
+		let epoch = *self.epoch.get_or_insert(timestamp);
 		// Each packet is placed by its own samples, which a decoder that holds or splits
 		// its output would hand back somewhere else.
 		let contract = |name: &str| {
@@ -639,7 +773,7 @@ impl Consumer {
 		// timestamps: those carry every tune-in and hole along with the spacing.
 		let covered = decoded.len() / self.decoder.layout().channels() as usize + trimmed;
 		// Concealment is the same length as the packet before it, and primes nothing.
-		if covered > 0 && !payload.is_empty() {
+		if covered > 0 && !lost {
 			self.target.set_frame(covered as f64 * 1000.0 / rate as f64);
 			self.frame = Duration::from_secs_f64(covered as f64 / rate as f64);
 			self.primed = self.primed.saturating_add(self.frame).min(self.warmup);
@@ -2240,6 +2374,263 @@ mod tests {
 				.fold(0f32, f32::max);
 			assert!(loudest < 0.5, "{bitrate}: concealed at {loudest}");
 		}
+	}
+
+	/// Opus recovers only when asked: with DRED on the encoder, a recovering consumer rebuilds
+	/// a lost packet, and a default one conceals it, counting nothing.
+	#[tokio::test(start_paused = true)]
+	async fn opus_recovers_only_when_asked() {
+		let mut config = EncodeConfig::new(48_000, Layout::Mono);
+		config.kind = Some(crate::encode::Kind::Voice);
+		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(32_000));
+		config.dred = Some(Duration::from_millis(100));
+		let mut encoder = Encoder::new(&config).unwrap();
+		let mut catalog = encoder.catalog();
+		catalog.warmup = None;
+		let frames = encoder.frame_size();
+		let packets: Vec<Bytes> = (0..60)
+			.map(|packet| {
+				let pcm: Vec<f32> = (packet * frames..(packet + 1) * frames)
+					.map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() * 0.3)
+					.collect();
+				crate::single(encoder.encode_all(&pcm).unwrap()).payload
+			})
+			.collect();
+
+		for recover in [None, Some(true)] {
+			let broadcast = moq_net::broadcast::Info::new().produce();
+			let track = broadcast
+				.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+				.unwrap();
+			let producer = moq_mux::container::Producer::new(
+				track.clone(),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+			);
+			for (index, payload) in packets.iter().enumerate().filter(|(index, _)| *index != 40) {
+				create_packet(
+					&track,
+					Timestamp::from_micros(index as u64 * 20_000).unwrap(),
+					payload.clone(),
+				);
+			}
+			let _finished = producer.finish().unwrap();
+			let mut consumer = Consumer::new(
+				&broadcast.consume(),
+				&catalog,
+				"audio",
+				Options {
+					delay: Delay {
+						max: Some(Duration::from_secs(10)),
+						..Delay::default()
+					},
+					recover,
+					..Options::new()
+				},
+			)
+			.await
+			.unwrap();
+			let mut gaps = 0;
+			while let Some(read) = consumer.read().await.unwrap() {
+				if matches!(read, Read::Gap { .. }) {
+					gaps += 1;
+				}
+			}
+			assert_eq!(gaps, 0, "recover={recover:?}");
+			match recover {
+				None => assert_eq!(consumer.losses(), Losses::default()),
+				_ => assert_eq!((consumer.losses().recovered, consumer.losses().concealed), (1, 0)),
+			}
+		}
+	}
+
+	/// How a test track shows its lost packets.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum Lost {
+		/// Only the stamps skip.
+		Stamps,
+		/// The publisher declares the skipped starts.
+		Declared,
+		/// Nothing declares them, so the container reports a gap.
+		Undeclared,
+	}
+
+	/// Writes one LiquidCodec-like packet per 80 ms group for each frame value, leaving out
+	/// the packets `lost` names (and declaring their groups skipped when `declared`), then
+	/// reads the whole track back: each frame's stamp in microseconds and its first sample,
+	/// the gaps, and the losses the consumer counted.
+	#[allow(
+		clippy::await_holding_lock,
+		reason = "the codec registry is process-global, so the test holds it for the whole read"
+	)]
+	async fn redundant_track(
+		values: &[f32],
+		lost: &[usize],
+		loss: Lost,
+		recover: Option<bool>,
+	) -> (Vec<(u128, f32, usize)>, usize, Losses, Duration) {
+		use crate::external::{self, test_codec};
+		let _guard = test_codec::LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+		external::register_liquid(Some(std::sync::Arc::new(test_codec::Redundant)));
+
+		let input = Input::new(24_000, Layout::Mono);
+		let mut encoder = Encoder::new(&EncodeConfig::from_input(crate::encode::Codec::Liquid, &input)).unwrap();
+		let mut catalog = encoder.catalog();
+		catalog.warmup = None;
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let frame = external::liquid::FRAME_SIZE;
+		let packets: Vec<(u64, Bytes)> = values
+			.iter()
+			.enumerate()
+			// Every packet is encoded, so the next one carries the lost one's copy.
+			.map(|(index, value)| {
+				let packet = crate::single(encoder.encode_all(&vec![*value; frame]).unwrap()).payload;
+				(index as u64 * 80_000, packet)
+			})
+			.enumerate()
+			.filter(|(index, _)| !lost.contains(index))
+			.map(|(_, packet)| packet)
+			.collect();
+		let mut producer = moq_mux::container::Producer::new(
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let mut previous = None;
+		for (micros, payload) in &packets {
+			match loss {
+				// Each its own group, created so nothing declares the starts a lost group
+				// leaves: the container reports the loss itself.
+				Lost::Undeclared => create_packet(&track, Timestamp::from_micros(*micros).unwrap(), payload.clone()),
+				// The same, with the lost groups' starts declared skipped.
+				Lost::Declared => {
+					if let Some(previous) = previous.filter(|previous| micros - previous > 80_000) {
+						track.skip_groups(previous + 1..*micros);
+					}
+					create_packet(&track, Timestamp::from_micros(*micros).unwrap(), payload.clone());
+				}
+				Lost::Stamps => {
+					producer
+						.write(moq_mux::container::Frame {
+							timestamp: Timestamp::from_micros(*micros).unwrap(),
+							decode: None,
+							duration: None,
+							payload: payload.clone(),
+							keyframe: true,
+						})
+						.unwrap();
+					producer.cut(None).unwrap();
+				}
+			}
+			previous = Some(*micros);
+		}
+		let _finished = producer.finish().unwrap();
+
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					max: Some(Duration::from_secs(10)),
+					..Delay::default()
+				},
+				estimate: false,
+				recover,
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		let delay = consumer.delay();
+		let mut frames = Vec::new();
+		let mut gaps = 0;
+		while let Some(read) = consumer.read().await.unwrap() {
+			match read {
+				Read::Frame(f) => {
+					let samples: Vec<f32> = f
+						.data
+						.as_chunks::<4>()
+						.0
+						.iter()
+						.map(|chunk| f32::from_le_bytes(*chunk))
+						.collect();
+					frames.push((f.timestamp.as_micros().unwrap(), samples[0], samples.len()));
+				}
+				Read::Gap { .. } => gaps += 1,
+				Read::End { .. } => {}
+			}
+		}
+		let losses = consumer.losses();
+		external::register_liquid(None);
+		(frames, gaps, losses, delay)
+	}
+
+	/// Equal within the rounding of the stand-in's mean.
+	fn close(a: &[f32], b: &[f32]) -> bool {
+		a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+	}
+
+	/// The value each 80 ms frame codes: distinct, so a rebuilt frame shows where it came from.
+	fn ramp(count: usize) -> Vec<f32> {
+		(0..count).map(|index| 0.01 * (index + 1) as f32).collect()
+	}
+
+	/// A single lost packet is rebuilt exactly from the copy the next packet carries, at its
+	/// own place in the timeline, with no gap: whether the container declares the loss or the
+	/// stamps alone show it.
+	#[tokio::test(start_paused = true)]
+	async fn a_lost_packet_is_rebuilt_from_the_next() {
+		for loss in [Lost::Stamps, Lost::Declared, Lost::Undeclared] {
+			let values = ramp(6);
+			let (frames, gaps, losses, delay) = redundant_track(&values, &[2], loss, None).await;
+			assert_eq!(gaps, 0, "loss={loss:?}: {frames:?}");
+			assert_eq!(losses.recovered, 1, "loss={loss:?}");
+			assert_eq!(losses.concealed, 0);
+			// The first frame loses the decoder's priming; every frame after it is whole.
+			let decoded: Vec<f32> = frames.iter().map(|frame| frame.1).collect();
+			assert!(close(&decoded, &values), "loss={loss:?}: {decoded:?}");
+			for pair in frames.windows(2) {
+				let ends = pair[0].0 + pair[0].2 as u128 * 1_000_000 / 24_000;
+				assert_eq!(pair[1].0, ends, "loss={loss:?}: the timeline broke at {}", pair[1].0);
+			}
+			// The look-ahead is one frame of playout delay, and nothing more.
+			assert_eq!(delay, Duration::from_millis(80));
+		}
+	}
+
+	/// In a burst of two, only the packet right before the next one has a copy, so the first
+	/// is concealed and the second rebuilt.
+	#[tokio::test(start_paused = true)]
+	async fn a_burst_conceals_all_but_the_last() {
+		let values = ramp(7);
+		let (frames, gaps, losses, _) = redundant_track(&values, &[2, 3], Lost::Undeclared, None).await;
+		assert_eq!(gaps, 0, "{frames:?}");
+		assert_eq!((losses.recovered, losses.concealed), (1, 1));
+		let decoded: Vec<f32> = frames.iter().map(|frame| frame.1).collect();
+		let mut expected = values.clone();
+		expected[2] = crate::external::test_codec::CONCEALED;
+		assert!(close(&decoded, &expected), "{decoded:?}");
+		let stamps: Vec<u128> = frames.iter().skip(1).map(|frame| frame.0).collect();
+		let want: Vec<u128> = (1..7).map(|index| index * 80_000 - 20_000).collect();
+		assert_eq!(stamps, want, "frames moved off the timeline");
+	}
+
+	/// A hole longer than the codec bridges is still a gap, and so is any hole when the
+	/// caller turns recovery off.
+	#[tokio::test(start_paused = true)]
+	async fn long_holes_and_opting_out_keep_the_gap() {
+		let values = ramp(20);
+		let lost: Vec<usize> = (2..16).collect();
+		let (_, gaps, losses, _) = redundant_track(&values, &lost, Lost::Undeclared, None).await;
+		assert_eq!(gaps, 1);
+		assert_eq!((losses.recovered, losses.concealed, losses.gaps), (0, 0, 1));
+
+		let (frames, gaps, losses, delay) = redundant_track(&ramp(6), &[2], Lost::Undeclared, Some(false)).await;
+		assert_eq!(gaps, 1, "{frames:?}");
+		assert_eq!(losses, Losses::default());
+		assert_eq!(delay, Duration::ZERO);
 	}
 
 	/// A refused packet primed nothing, so the window starts at the first one that decodes.
