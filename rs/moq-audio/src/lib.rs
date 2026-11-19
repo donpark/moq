@@ -91,6 +91,7 @@ mod frame;
 mod jitter;
 mod layout;
 mod level;
+mod libopus;
 #[cfg(target_os = "windows")]
 mod mediafoundation;
 mod opus;

@@ -1,9 +1,9 @@
-//! Opus through [`kodecs_opus`], a safe-Rust port of libopus 1.6.1.
+//! Opus through libopus 1.6.1, via [`opusic_sys`] (vendored C, `bundled`).
 
 use std::collections::VecDeque;
 
+use crate::libopus::{Application, Signal};
 use bytes::Bytes;
-use kodecs_opus::{Application, Signal};
 
 use super::Backend;
 use crate::encode::{Config, Encoded, Kind};
@@ -15,7 +15,7 @@ pub(super) const NAME: &str = "libopus";
 const MAX_PACKET_BYTES: usize = 4_000;
 
 pub(super) struct Libopus {
-	inner: kodecs_opus::Encoder,
+	inner: crate::libopus::Encoder,
 	scratch: Vec<u8>,
 	/// Packets submitted but not yet received, which reuse their slots across calls.
 	ready: VecDeque<Encoded>,
@@ -45,7 +45,7 @@ impl Libopus {
 
 		let mut backend = Box::new(Self {
 			// Avoid the extra full-sized Result temporaries of map_err and ?.
-			inner: match kodecs_opus::Encoder::new(sample_rate, opus::validate_channels(channels)?, application) {
+			inner: match crate::libopus::Encoder::new(sample_rate, opus::validate_channels(channels)?, application) {
 				Ok(encoder) => encoder,
 				Err(err) => return Err(opus::error(err, "create")),
 			},
