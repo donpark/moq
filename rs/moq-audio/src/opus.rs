@@ -74,10 +74,10 @@ pub(crate) fn frame_size(sample_rate: u32, duration: Duration) -> Result<usize, 
 /// Only a rejected argument or an unimplemented feature is a configuration libopus
 /// refuses. An allocation, internal, or state failure is a fault in the codec, which
 /// no other configuration is more likely to avoid.
-pub(crate) fn error(err: kodecs_opus::Error, context: &str) -> Error {
+pub(crate) fn error(err: crate::libopus::Error, context: &str) -> Error {
 	let message = format!("libopus {context} failed: {err}");
 	match err {
-		kodecs_opus::Error::BadArg | kodecs_opus::Error::Unimplemented => Error::Unsupported(message),
+		crate::libopus::Error::BadArg | crate::libopus::Error::Unimplemented => Error::Unsupported(message),
 		_ => Error::Codec(message),
 	}
 }
@@ -86,8 +86,8 @@ pub(crate) fn error(err: kodecs_opus::Error, context: &str) -> Error {
 ///
 /// Only a rejected packet is the stream's problem and worth skipping; the rest
 /// mean we handed libopus something wrong, which no later packet fixes.
-pub(crate) fn decode_error(err: kodecs_opus::Error) -> Result<Rejected, Error> {
-	if err == kodecs_opus::Error::InvalidPacket {
+pub(crate) fn decode_error(err: crate::libopus::Error) -> Result<Rejected, Error> {
+	if err == crate::libopus::Error::InvalidPacket {
 		return Ok(Rejected::decode(format!("libopus rejected the packet: {err}")));
 	}
 	Err(error(err, "decode"))
@@ -156,7 +156,7 @@ fn self_delimited(data: &[u8]) -> Option<(usize, usize)> {
 	if data.is_empty() {
 		return None;
 	}
-	let framesize = kodecs_opus::packet::samples_per_frame(data, 48_000).filter(|&size| size > 0)?;
+	let framesize = crate::libopus::packet::samples_per_frame(data, 48_000).filter(|&size| size > 0)?;
 
 	let toc = data[0];
 	let mut pos = 1usize;
@@ -286,7 +286,7 @@ fn parse_size(data: &[u8]) -> Option<(usize, i32)> {
 /// marked packet, so it reads as active. Erring that way keeps the rule from
 /// ever calling real audio silence, which is the direction that matters.
 pub(crate) fn carries_nothing(packet: &[u8]) -> bool {
-	match kodecs_opus::packet::frame_sizes(packet) {
+	match crate::libopus::packet::frame_sizes(packet) {
 		Ok(sizes) => !sizes.is_empty() && sizes.iter().all(|&size| size == 0),
 		Err(_) => false,
 	}
@@ -311,7 +311,7 @@ mod tests {
 
 	#[test]
 	fn only_argument_failures_are_unsupported() {
-		use kodecs_opus::Error as Opus;
+		use crate::libopus::Error as Opus;
 		assert!(matches!(error(Opus::BadArg, "ctx"), Error::Unsupported(_)));
 		assert!(matches!(error(Opus::Unimplemented, "ctx"), Error::Unsupported(_)));
 		assert!(matches!(error(Opus::AllocFail, "ctx"), Error::Codec(_)));

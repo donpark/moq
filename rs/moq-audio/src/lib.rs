@@ -82,6 +82,7 @@ mod layout;
 mod level;
 #[cfg(target_os = "windows")]
 mod mediafoundation;
+mod libopus;
 mod opus;
 mod pcm;
 mod resample;
