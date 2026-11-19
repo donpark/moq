@@ -375,7 +375,7 @@ async fn warmup_output(cut: Break, first: u64) -> (Vec<u128>, usize) {
 /// Publish one Legacy audio packet as its own group, naming the starts since the track's
 /// newest group lost: a reader joins it mid-stream, or reads what lies between as lost. An
 /// empty `payload` is an end marker.
-fn create_packet(track: &moq_net::track::Producer, timestamp: Timestamp, payload: Bytes) {
+pub(super) fn create_packet(track: &moq_net::track::Producer, timestamp: Timestamp, payload: Bytes) {
 	let from = track.largest().map_or(0, |largest| largest.group + 1);
 	let writer = track.requests();
 	let group = writer.create_group(legacy(timestamp, payload)).unwrap();

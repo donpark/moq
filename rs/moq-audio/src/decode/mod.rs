@@ -23,12 +23,14 @@ mod consumer;
 mod decoded;
 mod decoder;
 mod observer;
+mod recovery;
 
 pub(crate) use backend::{Rejected, Submitted};
 pub use backpressure::Backpressure;
 pub use consumer::{Consumer, Delay, Options, Output, Prepared, Read, Start, Stats};
 pub use decoded::Decoded;
 pub use decoder::{Backend, Config, Decoder};
+pub use recovery::{Losses, Recovery};
 
 #[cfg(test)]
 pub(crate) use consumer::tests::{create_spaced, link, origin};

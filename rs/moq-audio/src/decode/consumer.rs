@@ -17,6 +17,7 @@ use bytes::Bytes;
 use super::backpressure::{self, Backpressure};
 use super::decoder::{Config, Decoder};
 use super::observer::Observer;
+use super::recovery::{Losses, Recovery};
 use super::{Rejected, Submitted};
 use crate::resample::{Remix, Resampler};
 use crate::{Activity, Error, Format, Frame, Layout};
@@ -45,7 +46,9 @@ pub enum Read {
 	///
 	/// A codec that conceals loss (Opus) fills up to the first 100 ms of the
 	/// loss with [`Read::Frame`]s first, so the gap covers only the rest, and a shorter loss
-	/// reads as no gap at all. A loss across a declared [`Read::End`] is never concealed.
+	/// reads as no gap at all. A consumer that recovers (see [`Options::recover`]) bridges a
+	/// loss up to the codec's [`Recovery::max_burst`] instead. A loss across a declared
+	/// [`Read::End`] is never concealed.
 	///
 	/// The span is an upper bound, and `timestamp` is in the scale of the frame that follows.
 	#[non_exhaustive]
@@ -148,6 +151,16 @@ pub struct Options {
 	/// congestion: higher is sent first. Defaults to hang's `PRIORITY.audio`;
 	/// [`Consumer::set_priority`] moves it while running.
 	pub priority: i8,
+	/// Rebuild lost packets the codec can, from the redundancy later packets carry, rather
+	/// than only conceal the first 100 ms of a loss and report the rest as a [`Read::Gap`].
+	/// `None` (the default) leaves it to the codec: LiquidCodec recovers, Opus does not.
+	/// `Some(true)` on a codec without [`Decoder::recovery`] changes nothing.
+	///
+	/// A recovering consumer holds at least the codec's [`Recovery::lookahead`] of playout
+	/// delay, fills a hole up to [`Recovery::max_burst`] with rebuilt or concealed audio once
+	/// the packet after it arrives, and counts what it filled in [`Consumer::losses`]. A
+	/// longer hole is concealed and gapped as without recovery.
+	pub recover: Option<bool>,
 }
 
 impl Default for Options {
@@ -159,6 +172,7 @@ impl Default for Options {
 			estimate: true,
 			start: Start::default(),
 			priority: hang::catalog::PRIORITY.audio,
+			recover: None,
 		}
 	}
 }
@@ -278,6 +292,13 @@ pub struct Consumer {
 	/// Packets the decoder holds output for, and the breaks read behind them, in
 	/// stream order. Empty whenever the decoder readies each packet at once.
 	steps: VecDeque<Step>,
+	/// How the codec recovers lost packets, when this consumer recovers.
+	recovery: Option<Recovery>,
+	/// A loss the container reported, held until the packet after it shows whether
+	/// recovery bridges it.
+	deferred: Option<(moq_net::Timestamp, Duration)>,
+	/// What recovery filled in so far.
+	losses: Losses,
 }
 
 /// What [`Consumer::next`] hands [`Consumer::read`].
@@ -423,7 +444,12 @@ impl Prepared<'_> {
 		} = self;
 		let name = name.into();
 		let warmup = catalog.warmup.unwrap_or_default().min(moq_mux::container::DELAY_MAX);
+		let recovery = decoder
+			.recovery()
+			.filter(|recovery| options.recover.unwrap_or(recovery.by_default));
+		// A recovering codec needs the packet after a loss before the lost one plays.
 		let delay = options.delay.min.unwrap_or_default();
+		let delay = recovery.map_or(delay, |recovery| delay.max(recovery.lookahead));
 		let mode = if options.estimate {
 			Mode::Auto(delay)
 		} else {
@@ -545,6 +571,9 @@ impl Prepared<'_> {
 			steps: VecDeque::new(),
 			stats: Stats::default(),
 			rejecting: false,
+			recovery,
+			deferred: None,
+			losses: Losses::default(),
 		})
 	}
 }
@@ -680,6 +709,13 @@ impl Consumer {
 		self.stats.clone()
 	}
 
+	/// What loss recovery filled in so far: packets rebuilt from later ones, packets
+	/// concealed, and holes too long to bridge. All zero unless this consumer recovers
+	/// (see [`Options::recover`]).
+	pub fn losses(&self) -> Losses {
+		self.losses
+	}
+
 	/// Read decoded PCM or a track boundary, or `None` when the track ends.
 	///
 	/// [`Frame::activity`] reports whether the packet these samples came from
@@ -705,7 +741,10 @@ impl Consumer {
 
 			match self.next().await? {
 				Some(Next::Flush) => self.flush_held()?,
-				Some(Next::Drain) => self.finish()?,
+				Some(Next::Drain) => {
+					self.flush_deferred()?;
+					self.finish()?;
+				}
 				Some(Next::Read(Encoded::Frame { group, frame, .. })) => {
 					let first = !std::mem::replace(&mut self.started, true);
 					// A group with nothing below it, which its publisher declares by skipping
@@ -743,9 +782,22 @@ impl Consumer {
 						}
 					}
 				}
+				// A recovering codec may bridge the loss once the packet after it arrives,
+				// so it waits for that packet before it becomes a gap.
+				Some(Next::Read(Encoded::Gap {
+					timestamp, duration, ..
+				})) if self.recovery.is_some()
+					&& self.end.is_none()
+					&& self.next_start.is_some()
+					&& self.steps.is_empty() =>
+				{
+					self.started = true;
+					self.deferred.get_or_insert((timestamp, duration));
+				}
 				Some(Next::Read(Encoded::Gap {
 					timestamp, duration, ..
 				})) => {
+					self.flush_deferred()?;
 					// A second break behind held output: the first one's far side is here.
 					if self.held_break().is_some() {
 						self.flush_held()?;
@@ -755,6 +807,7 @@ impl Consumer {
 					self.advance()?;
 				}
 				Some(Next::Read(Encoded::End { group, end, .. })) => {
+					self.flush_deferred()?;
 					if self.held_break().is_some() {
 						self.flush_held()?;
 					}
@@ -764,6 +817,7 @@ impl Consumer {
 				// A read kind added later carries nothing this decoder plays.
 				Some(_) => continue,
 				None => {
+					self.flush_deferred()?;
 					self.finish()?;
 					return Ok(self.pop_ready());
 				}
@@ -780,7 +834,7 @@ impl Consumer {
 	/// returned as such and readies nothing to place.
 	fn submit(&mut self, payload: &[u8], mut packet: Held) -> Result<Submitted, Error> {
 		if self.steps.is_empty() {
-			self.begin(&packet)?;
+			self.begin(&packet, Some(payload))?;
 			packet.begun = true;
 		}
 		self.decode(payload, packet)
@@ -823,7 +877,7 @@ impl Consumer {
 				}
 				Some(Step::Packet(packet)) if !packet.begun => {
 					let held = packet.clone();
-					self.begin(&held)?;
+					self.begin(&held, None)?;
 					// Only once begun: a failed begin is retried on the next read.
 					if let Some(Step::Packet(packet)) = self.steps.front_mut() {
 						packet.begun = true;
@@ -922,8 +976,9 @@ impl Consumer {
 
 	/// Settle where `packet` lands once every earlier packet's output is placed: a
 	/// fresh encoder past a declared end restarts the timeline, and a timestamp
-	/// that misses where the last packet ended is a hole.
-	fn begin(&mut self, packet: &Held) -> Result<(), Error> {
+	/// that misses where the last packet ended is a hole, which a recovering consumer
+	/// bridges from `payload`, the packet's own, when it has it.
+	fn begin(&mut self, packet: &Held, payload: Option<&[u8]>) -> Result<(), Error> {
 		// A later group after a declared end comes from a fresh encoder; the end's
 		// own group carries the stopped encoder's final packets, trimmed below.
 		if let Some(group) = packet.group
@@ -941,14 +996,21 @@ impl Consumer {
 		// Skipped once an end marker arrives, because from there the terminal
 		// phase reconstructs each batch's time from the marker rather than
 		// reading it off the packet, so there is nothing left to compare.
+		//
+		// A loss held for recovery is this same hole, which the packet now measures.
+		self.deferred = None;
 		let timestamp = packet.timestamp;
 		if self.end.is_none()
 			&& let Some(next) = self.next_start
 			&& discontinuous(next, timestamp)?
+			&& !self.bridge(next, timestamp, payload)?
 		{
 			// A hole is lost media, concealed as far as the codec can.
 			let next = self.conceal(timestamp)?.unwrap_or(next);
 			if discontinuous(next, timestamp)? {
+				if self.recovery.is_some() {
+					self.losses.gaps += 1;
+				}
 				if let Some((frame, arrived)) = self.gap()? {
 					self.ready.push_back((Read::Frame(frame), arrived));
 				}
@@ -988,6 +1050,9 @@ impl Consumer {
 			Some(end) => earlier(end.convert(resume.scale().ok_or(moq_net::TimeOverflow)?)?, resume),
 			None => timestamp,
 		};
+		if self.recovery.is_some() {
+			self.losses.gaps += 1;
+		}
 		self.boundary = Some(Duration::try_from(timestamp)?);
 		self.restart()?;
 		self.warmup_pending = !self.warmup.is_zero();
@@ -1041,9 +1106,77 @@ impl Consumer {
 		if concealed == 0 {
 			return Ok(None);
 		}
+		if self.recovery.is_some() {
+			self.losses.concealed += concealed as u64;
+		}
 		let end = advance(start, concealed * samples, rate)?;
 		self.next_start = Some(end);
 		Ok(Some(end))
+	}
+
+	/// Handle a loss held for recovery as any other, when something other than the packet
+	/// after it came next.
+	fn flush_deferred(&mut self) -> Result<(), Error> {
+		match self.deferred.take() {
+			Some((timestamp, duration)) => self.lost(timestamp, duration),
+			None => Ok(()),
+		}
+	}
+
+	/// Fill the hole between `next`, where the timeline should have continued, and the
+	/// packet at `timestamp` with recovered audio, when this consumer recovers, the hole
+	/// is short enough, and `packet` (the one after the hole) is at hand with nothing
+	/// ahead of it in the decoder. Returns whether it did, leaving the timeline continuous.
+	fn bridge(
+		&mut self,
+		next: moq_net::Timestamp,
+		timestamp: moq_net::Timestamp,
+		packet: Option<&[u8]>,
+	) -> Result<bool, Error> {
+		let (Some(recovery), Some(packet)) = (self.recovery, packet) else {
+			return Ok(false);
+		};
+		if !self.steps.is_empty() {
+			return Ok(false);
+		}
+		let next = next.convert(timestamp.scale().ok_or(moq_net::TimeOverflow)?)?;
+		// An overlap, or no packet length to count the hole in yet.
+		if timestamp <= next || self.frame.is_zero() {
+			return Ok(false);
+		}
+		let hole = Duration::try_from(timestamp.checked_sub(next)?)?;
+		if hole > recovery.max_burst + self.frame / 2 {
+			return Ok(false);
+		}
+		let lost = (hole.as_secs_f64() / self.frame.as_secs_f64()).round() as usize;
+		if lost == 0 {
+			return Ok(false);
+		}
+		for missing in 0..lost {
+			// Placed like a concealed packet: no group, priming nothing.
+			let held = Held {
+				timestamp: self.next_start.unwrap_or(next),
+				group: None,
+				fade: false,
+				origin: Origin::Later,
+				begun: true,
+				arrived: self.popped,
+			};
+			self.steps.push_back(Step::Packet(held));
+			let rebuilt = match self.decoder.recover(Some(packet), lost - missing) {
+				Ok(rebuilt) => rebuilt,
+				Err(err) => {
+					self.steps.pop_back();
+					return Err(err);
+				}
+			};
+			self.advance()?;
+			match rebuilt {
+				true => self.losses.recovered += 1,
+				false => self.losses.concealed += 1,
+			}
+		}
+		Ok(true)
 	}
 
 	/// Place one packet's decoded output, `trimmed` frames of codec delay already
@@ -1665,3 +1798,5 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 mod history;
+#[cfg(test)]
+mod recovery;
