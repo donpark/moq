@@ -48,7 +48,7 @@ pub(crate) struct Openh264 {
 	applied: Applied,
 	/// openh264 builds the underlying encoder lazily on the first frame and
 	/// rejects `SetOption` with `cmInitExpected` until it exists, so a rate set
-	/// before then waits here and is applied once there's something to set it on.
+	/// before then waits here for the first frame (see `encode`).
 	pending: Option<u64>,
 	/// Whether a frame has gone through, i.e. whether the encoder exists yet.
 	started: bool,
@@ -205,23 +205,33 @@ impl Openh264 {
 
 impl Backend for Openh264 {
 	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
-		// A rate deferred from before the encoder existed lands here, ahead of the
-		// frame rather than after it, so a rejected rate can't cost us a frame's
-		// packets on the way out.
-		if self.started
-			&& let Some(bitrate) = self.pending.take()
-		{
+		// Software path: needs CPU I420, downloading a GPU surface if necessary.
+		let i420 = frame.surface.to_i420()?;
+		let (w, h) = (i420.width as usize, i420.height as usize);
+		let yuv = YUVSlices::new((i420.y(), i420.u(), i420.v()), (w, h), (w, w / 2, w / 2));
+
+		// A rate set before the encoder existed. The first frame is a keyframe
+		// sized by the opening rate: a rung opened at its configured 2 Mbit/s for
+		// a link that carries 400 kbit/s sent a keyframe sized for 2 Mbit/s. So
+		// code this frame once to build the encoder, drop it, set the rate, and
+		// code the frame again as the keyframe. Opening at the rate instead would
+		// declare a lower level in the SPS and move the rendition to a new track.
+		// The rate lands ahead of the frame that goes out, so a rejected rate
+		// can't cost us that frame's packets.
+		if let Some(bitrate) = self.pending.take() {
+			if !self.started {
+				self.encoder
+					.encode(&yuv)
+					.map_err(|e| Error::codec(anyhow::anyhow!("openh264 encode: {e}")))?;
+				self.started = true;
+				self.encoder.force_intra_frame();
+			}
 			self.apply_bitrate(bitrate)?;
 		}
 
 		if cut {
 			self.encoder.force_intra_frame();
 		}
-
-		// Software path: needs CPU I420, downloading a GPU surface if necessary.
-		let i420 = frame.surface.to_i420()?;
-		let (w, h) = (i420.width as usize, i420.height as usize);
-		let yuv = YUVSlices::new((i420.y(), i420.u(), i420.v()), (w, h), (w, w / 2, w / 2));
 
 		let bitstream = self
 			.encoder
@@ -254,8 +264,8 @@ impl Backend for Openh264 {
 	}
 
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
-		// Nothing to set it on yet: defer to the first frame. The contract is only
-		// that the rate takes effect from roughly the next frame, and it does.
+		// Nothing to set it on yet: defer to the first frame, which goes out at
+		// this rate.
 		if !self.started {
 			self.pending = Some(bitrate);
 			return Ok(());
@@ -297,6 +307,22 @@ mod tests {
 	fn gray() -> Frame {
 		let size = crate::Size::new(320, 240);
 		let i420 = I420::new(size, vec![0x80u8; I420::len(size).unwrap()]).unwrap();
+		Frame::new(Surface::I420(i420), moq_net::Timestamp::from_micros(0).unwrap())
+	}
+
+	/// A gradient under light grain: detail a coarser quantizer drops, so its
+	/// size follows the rate.
+	fn grain() -> Frame {
+		let size = crate::Size::new(320, 240);
+		let mut seed = 0x2545_f491_u32;
+		let bytes = (0..I420::len(size).unwrap())
+			.map(|index| {
+				seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+				let ramp = (index % 320) as u32 * 160 / 320 + 48;
+				(ramp + (seed >> 28)) as u8
+			})
+			.collect();
+		let i420 = I420::new(size, bytes).unwrap();
 		Frame::new(Surface::I420(i420), moq_net::Timestamp::from_micros(0).unwrap())
 	}
 
@@ -375,6 +401,30 @@ mod tests {
 		enc.encode_all(&gray(), false).unwrap();
 
 		assert_eq!(enc.read_bitrate(), (opened / 4) as i64, "the deferred rate resurrected");
+	}
+
+	/// A rate set before the first frame sizes the opening keyframe: the one a
+	/// viewer who switches to a rung waits for, sent when the link is already
+	/// full of the rung it leaves.
+	#[test]
+	fn a_rate_set_before_the_first_frame_sizes_the_opening_keyframe() {
+		let opened = config().resolved_bitrate().as_bps();
+		let keyframe = |rate: Option<u64>| {
+			let mut enc = Openh264::new(&config()).unwrap();
+			if let Some(rate) = rate {
+				enc.set_bitrate(rate).unwrap();
+			}
+			let units = enc.encode_all(&grain(), false).unwrap();
+			assert_eq!(units.len(), 1);
+			assert!(units[0].keyframe);
+			units[0].payload.len()
+		};
+		let full = keyframe(None);
+		let low = keyframe(Some(opened / 8));
+		assert!(
+			low * 2 < full,
+			"{low} bytes at an eighth of the rate, {full} at the opening rate"
+		);
 	}
 
 	/// A calm scene spends well under a generous cap, held there by the quantizer
