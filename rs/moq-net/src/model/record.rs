@@ -17,6 +17,12 @@ use crate::Error;
 /// settles costs what the cache would hold, never more.
 pub(super) const RUN_OVERHEAD: u64 = 2 * size_of::<(Range<u64>, Pending)>() as u64;
 
+/// Runs a record holds before it folds what it settled for good, pressure or not. A pool is
+/// unbounded unless its app sizes it, and one sized for video rarely presses a reader of a
+/// small track, so a fold that waited for a debt would let a long subscription keep every run
+/// it ever settled.
+pub(super) const FOLD_RUNS: u64 = 256;
+
 /// One reader's record of every key it settled, as runs.
 #[derive(Default)]
 pub(crate) struct Record {
@@ -44,6 +50,9 @@ pub(crate) struct Record {
 	/// A fold forgot the runs copied from the track's drop set, which the next drop scan
 	/// folds in again in full.
 	pub(super) rescan: bool,
+	/// The runs at which it folds next without a debt: [`FOLD_RUNS`], or twice what the last
+	/// fold left, so a prefix no fold can raise costs one fold per doubling, not one per read.
+	fold_at: u64,
 }
 
 /// A run a reader has yet to report, and whether it was copied from the track's runs, which a
@@ -223,19 +232,23 @@ impl Record {
 		if self.failed {
 			return Err(Error::Lagged);
 		}
-		let bytes = (self.runs() + beside.runs()) * RUN_OVERHEAD;
+		let runs = self.runs() + beside.runs();
+		let bytes = runs * RUN_OVERHEAD;
 		let bill = match &mut self.bill {
 			Some(bill) => bill,
 			None if bytes == 0 => return Ok(()),
 			None => self.bill.insert(account().reader()),
 		};
 		bill.set(bytes);
-		if bill.debt() == 0 {
+		let pressed = bill.debt() > 0;
+		if !pressed && runs < self.fold_at.max(FOLD_RUNS) {
 			return Ok(());
 		}
-		self.fold(handed, beside);
+		self.fold(handed, beside, pressed);
 		beside.forget_below(self.floor);
-		let bytes = (self.runs() + beside.runs()) * RUN_OVERHEAD;
+		let runs = self.runs() + beside.runs();
+		self.fold_at = runs.saturating_mul(2);
+		let bytes = runs * RUN_OVERHEAD;
 		let bill = self.bill.as_mut().expect("opened above");
 		bill.set(bytes);
 		if bill.debt() > 0 && bill.ends() {
@@ -250,20 +263,25 @@ impl Record {
 	/// verdicts: its stale skips and what `beside` gave up, which a wider budget would offer
 	/// again only while they were held. Not final are the runs given up and not reported yet,
 	/// and the keys nothing settled.
-	fn fold(&mut self, handed: Option<u64>, beside: &dyn Beside) {
+	///
+	/// Only under `pressed` does it also forget the runs copied from the track's drop set,
+	/// which a rescan restores: without a debt they wait to be reported, as any pending run.
+	fn fold(&mut self, handed: Option<u64>, beside: &dyn Beside, pressed: bool) {
 		// The runs copied from the track's drop set go first: the next scan folds in again
 		// whatever the track still holds.
-		let received: Vec<_> = self
-			.pending
-			.iter()
-			.filter(|(_, pending)| pending.received)
-			.map(|(run, _)| run.clone())
-			.collect();
-		if !received.is_empty() {
-			for run in received {
-				self.pending.remove(run);
+		if pressed {
+			let received: Vec<_> = self
+				.pending
+				.iter()
+				.filter(|(_, pending)| pending.received)
+				.map(|(run, _)| run.clone())
+				.collect();
+			if !received.is_empty() {
+				for run in received {
+					self.pending.remove(run);
+				}
+				self.rescan = true;
 			}
-			self.rescan = true;
 		}
 		let mut floor = self.floor;
 		loop {
@@ -360,6 +378,35 @@ mod test {
 		assert_eq!(pool.used(), 495 * RUN_OVERHEAD);
 		drop(record);
 		assert_eq!(pool.used(), 0);
+	}
+
+	/// With no debt, as on an unbounded pool, a record past [`FOLD_RUNS`] still folds what is
+	/// final, so a long subscription keeps only the runs it has yet to settle.
+	#[test]
+	fn a_record_folds_past_its_runs_without_a_debt() {
+		let pool = cache::Pool::unbounded();
+		let track = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
+		let mut record = Record::default();
+		// Every other group handed out and the rest dropped: a run per group.
+		let end = 2 * FOLD_RUNS;
+		for key in 0..end {
+			match key % 2 {
+				0 => assert!(record.delivered.insert(key)),
+				_ => record.reported.insert(key..key + 1, Report::Dropped),
+			}
+		}
+		// Above a key nothing settled.
+		record.reported.insert(end + 1..end + 2, Report::Skip);
+		record.settle(|| track.clone(), &mut (), None).unwrap();
+		assert!(record.told(end - 1), "the final prefix folded");
+		assert!(!record.told(end), "a key nothing settled stops it");
+		assert_eq!(record.runs(), 1, "only the run above it stays");
+		assert_eq!(pool.used(), RUN_OVERHEAD);
+		// Under the threshold nothing folds, though the gap is settled now.
+		record.delivered.insert(end);
+		record.settle(|| track.clone(), &mut (), None).unwrap();
+		assert_eq!(record.floor, end);
+		assert_eq!(record.runs(), 1);
 	}
 
 	/// Under a debt its track could not pay, a record folds what is final into its floor:
