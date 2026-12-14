@@ -56,7 +56,8 @@ use objc2_video_toolbox::{
 	kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kVTCompressionPropertyKey_ProfileLevel,
 	kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
 	kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, kVTCompressionPropertyKey_YCbCrMatrix,
-	kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
+	kVTEncodeFrameOptionKey_ForceKeyFrame, kVTInvalidSessionErr, kVTProfileLevel_H264_High_AutoLevel,
+	kVTProfileLevel_HEVC_Main_AutoLevel, kVTVideoEncoderMalfunctionErr,
 };
 
 use super::super::encoder::{Applied, Codec, Config, Preset, Qp};
@@ -180,6 +181,20 @@ pub(crate) struct VideoToolbox {
 	/// group it asked for still opens.
 	keyframe_pending: bool,
 	applied: Applied,
+	/// What the session opened with, for a new one when VideoToolbox drops it
+	/// ([`reopen`](Self::reopen)).
+	config: Config,
+	/// The bitrate last set, which a new session takes over from the config's.
+	bitrate: u64,
+}
+
+/// Whether VideoToolbox gave the session up, so every later frame would fail
+/// with the same status until a new one opens. iOS drops an app's sessions
+/// while it is in the background (`kVTInvalidSessionErr`, seen on the first
+/// frame after the app came back), and an encoder can malfunction. libwebrtc
+/// opens a new session on both.
+fn session_lost(status: i32) -> bool {
+	status == kVTInvalidSessionErr || status == kVTVideoEncoderMalfunctionErr
 }
 
 impl VideoToolbox {
@@ -303,24 +318,18 @@ impl VideoToolbox {
 			frame_index: 0,
 			keyframe_pending: false,
 			applied: Applied::new(preset, format!("{controls}, {rate}")),
+			config: config.clone(),
+			bitrate: config.resolved_bitrate().as_bps(),
 		})
 	}
-}
 
-impl Backend for VideoToolbox {
-	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+	/// Hand `image` to the session, a forced keyframe if `cut`, returning
+	/// VideoToolbox's status.
+	fn submit(&mut self, image: &CVImageBuffer, timestamp: Timestamp, cut: bool) -> i32 {
 		self.session.sink.error = None;
-		// `complete_frames` below forces this frame out before returning, so every
-		// access unit the callback sees until then came from it.
-		self.session.sink.timestamp = frame.timestamp;
-		let before = self.session.sink.ready.len();
-
-		// Zero-copy when the capture handed us a surface; otherwise upload I420.
-		let pixel_buffer = match &frame.surface {
-			Surface::PixelBuffer(surface) => surface.buffer.clone(),
-			Surface::I420(i420) => crate::frame::apple::upload_i420(i420)?,
-		};
-		let image: &CVImageBuffer = &pixel_buffer;
+		// `complete_frames` in `encode` forces this frame out before returning, so
+		// every access unit the callback sees until then came from it.
+		self.session.sink.timestamp = timestamp;
 
 		// Presentation timestamps must strictly increase; the moq timestamp is
 		// attached downstream, so a monotonic frame index over the framerate is
@@ -333,10 +342,8 @@ impl Backend for VideoToolbox {
 		};
 		self.frame_index += 1;
 
-		let cut = cut || self.keyframe_pending;
 		let frame_properties = cut.then_some(&*self.force_keyframe);
-
-		let status = unsafe {
+		unsafe {
 			self.session.encode_frame(
 				image,
 				pts,
@@ -345,7 +352,45 @@ impl Backend for VideoToolbox {
 				ptr::null_mut(),
 				ptr::null_mut(),
 			)
+		}
+	}
+
+	/// Open a new session in place of one VideoToolbox gave up
+	/// ([`session_lost`]), at the bitrate last set. Without it, a phone that came
+	/// back from the background failed every frame of the rendition, and the
+	/// publisher gave the rendition up for the rest of the call.
+	fn reopen(&mut self, status: i32) -> Result<(), Error> {
+		tracing::warn!(status, "VideoToolbox dropped the encoder session; opening a new one");
+		let mut fresh = Self::new(&self.config)?;
+		set_rate(&fresh.session, self.bitrate, fresh.burst)?;
+		fresh.bitrate = self.bitrate;
+		fresh.frame_index = self.frame_index;
+		fresh.session.sink.ready = std::mem::take(&mut self.session.sink.ready);
+		*self = fresh;
+		Ok(())
+	}
+}
+
+impl Backend for VideoToolbox {
+	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+		// Zero-copy when the capture handed us a surface; otherwise upload I420.
+		let pixel_buffer = match &frame.surface {
+			Surface::PixelBuffer(surface) => surface.buffer.clone(),
+			Surface::I420(i420) => crate::frame::apple::upload_i420(i420)?,
 		};
+		let image: &CVImageBuffer = &pixel_buffer;
+
+		let mut cut = cut || self.keyframe_pending;
+		let mut before = self.session.sink.ready.len();
+		let mut status = self.submit(image, frame.timestamp, cut);
+		if session_lost(status) {
+			// The new session's first frame is a keyframe; forced, so a dropped one
+			// carries over like any cut.
+			self.reopen(status)?;
+			cut = true;
+			before = self.session.sink.ready.len();
+			status = self.submit(image, frame.timestamp, cut);
+		}
 		if status != 0 {
 			return Err(Error::codec(anyhow::anyhow!(
 				"VTCompressionSessionEncodeFrame failed: {status}"
@@ -382,7 +427,9 @@ impl Backend for VideoToolbox {
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		// Both rate keys are settable on a live session and take effect without
 		// an IDR, which is exactly what the rate control loop wants.
-		set_rate(&self.session, bitrate, self.burst)
+		set_rate(&self.session, bitrate, self.burst)?;
+		self.bitrate = bitrate;
+		Ok(())
 	}
 
 	fn can_cut(&self) -> bool {
@@ -901,6 +948,47 @@ mod tests {
 				moved.peak <= 250_000,
 				"{codec:?}: the limit did not follow set_bitrate: {moved:?}"
 			);
+		}
+	}
+
+	/// A session VideoToolbox gave up, as iOS does to an app in the background,
+	/// opens again at the bitrate last set, and the frame that found it gone goes
+	/// out as the new session's keyframe.
+	#[test]
+	#[tracing_test::traced_test]
+	fn a_dropped_session_opens_again_at_the_bitrate_last_set() {
+		for codec in [Codec::H264, Codec::H265] {
+			let config = Config {
+				codec,
+				..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let mut encoder = VideoToolbox::new(&config).unwrap();
+			encoder.set_bitrate(300_000).unwrap();
+			let size = config.size();
+			let frame = |index: u64| {
+				Frame::new(
+					moq_net::Timestamp::from_micros(index * 33_333).unwrap(),
+					Surface::I420(I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap()),
+				)
+			};
+			assert!(encoder.encode_all(&frame(0), false).unwrap()[0].keyframe);
+			assert!(!encoder.encode_all(&frame(1), false).unwrap()[0].keyframe);
+
+			unsafe { encoder.session.raw.invalidate() };
+			let packets = encoder.encode_all(&frame(2), false).unwrap();
+			assert_eq!(packets.len(), 1, "{codec:?}");
+			assert!(
+				packets[0].keyframe,
+				"{codec:?}: the new session did not open on a keyframe"
+			);
+			assert_eq!(packets[0].timestamp, frame(2).timestamp);
+			assert!(logs_contain("dropped the encoder session"));
+			assert_eq!(
+				read_number(&encoder.session, unsafe { kVTCompressionPropertyKey_AverageBitRate }),
+				300_000,
+				"{codec:?}: the new session took the config's bitrate"
+			);
+			assert!(!encoder.encode_all(&frame(3), false).unwrap()[0].keyframe);
 		}
 	}
 

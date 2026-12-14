@@ -40,7 +40,7 @@ use objc2_core_video::{
 use objc2_video_toolbox::{
 	VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord, VTDecompressionSession,
 	kVTCouldNotFindVideoDecoderErr, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-	kVTVideoDecoderUnsupportedDataFormatErr,
+	kVTInvalidSessionErr, kVTVideoDecoderMalfunctionErr, kVTVideoDecoderUnsupportedDataFormatErr,
 };
 
 use super::{Backend, Codec, Config, Stream};
@@ -162,6 +162,19 @@ pub(crate) struct VideoToolbox {
 	sink: Box<Sink>,
 	/// Pictures paired with their timestamps, waiting for `receive`.
 	ready: VecDeque<Frame>,
+	/// Set when a session VideoToolbox gave up was replaced
+	/// ([`reopen`](VideoToolbox::reopen)): the new one holds no reference
+	/// pictures, so delta frames wait for the next keyframe.
+	awaiting_keyframe: bool,
+}
+
+/// Whether VideoToolbox gave the session up, so every later access unit would
+/// fail with the same status until a new one opens. iOS drops an app's
+/// sessions while it is in the background (`kVTInvalidSessionErr`, seen on the
+/// first access unit after the app came back), and a decoder can malfunction.
+/// libwebrtc opens a new session on both.
+fn session_lost(status: i32) -> bool {
+	status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr
 }
 
 impl Drop for VideoToolbox {
@@ -200,6 +213,7 @@ impl VideoToolbox {
 			pending: VecDeque::new(),
 			sink: Box::new(Sink::default()),
 			ready: VecDeque::new(),
+			awaiting_keyframe: false,
 		};
 		if let Some(parameter_sets) = &stream.parameter_sets {
 			let split = Split::new(codec, parameter_sets.clone())?;
@@ -311,6 +325,33 @@ impl VideoToolbox {
 		Ok(())
 	}
 
+	/// Hand one length-prefixed access unit to the session, returning
+	/// VideoToolbox's status.
+	fn submit(&self, avcc: &[u8], sample_time: i64) -> Result<i32, Error> {
+		let live = self
+			.session
+			.as_ref()
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("no VideoToolbox decompression session")))?;
+		let sample = make_sample_buffer(avcc, &live.format, sample_time)?;
+		Ok(unsafe {
+			live.session
+				.decode_frame(&sample, VTDecodeFrameFlags(0), ptr::null_mut(), ptr::null_mut())
+		})
+	}
+
+	/// Open a new session from the parameter sets already seen, in place of one
+	/// VideoToolbox gave up ([`session_lost`]). Without it, a phone that came
+	/// back from the background refused every picture until the player gave the
+	/// rendition up.
+	fn reopen(&mut self, status: i32) -> Result<(), Error> {
+		tracing::warn!(status, "VideoToolbox dropped the decoder session; opening a new one");
+		// Whatever the dropped session still held is lost with it.
+		self.session = None;
+		self.sink.frames.clear();
+		self.sink.error = None;
+		self.ensure_session(None, None, None)
+	}
+
 	/// Pair one callback time back to the timestamp of its submitted access unit.
 	fn take_timestamp(&mut self, sample_time: i64) -> Result<Timestamp, Error> {
 		let found = self.pending.iter().position(|(fed, _)| *fed == sample_time);
@@ -339,7 +380,10 @@ impl VideoToolbox {
 }
 
 impl Backend for VideoToolbox {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
+		if self.awaiting_keyframe && !keyframe {
+			return Ok(());
+		}
 		// Split the Annex-B access unit, pull out any parameter sets, and gather
 		// the slices into length-prefixed (4-byte) form.
 		let Split { vps, sps, pps, avcc } = Split::new(self.codec, access_unit)?;
@@ -350,24 +394,31 @@ impl Backend for VideoToolbox {
 		self.sink.error = None;
 		self.ensure_session(vps, sps, pps)?;
 		// No parameter sets yet (e.g. a delta frame before the first keyframe).
-		let Some(live) = &self.session else {
+		if self.session.is_none() {
 			return Ok(());
-		};
+		}
 
 		// A parameter-set-only access unit has nothing to decode.
 		let decoded = if avcc.is_empty() {
 			None
 		} else {
 			let sample_time = self.sample_index;
-			let sample = make_sample_buffer(&avcc, &live.format, sample_time)?;
-			let status = unsafe {
-				live.session
-					.decode_frame(&sample, VTDecodeFrameFlags(0), ptr::null_mut(), ptr::null_mut())
-			};
+			let mut status = self.submit(&avcc, sample_time)?;
+			if session_lost(status) {
+				self.reopen(status)?;
+				if !keyframe {
+					self.awaiting_keyframe = true;
+					return Ok(());
+				}
+				status = self.submit(&avcc, sample_time)?;
+			}
 			if status != 0 {
 				return Err(Error::codec(anyhow::anyhow!(
 					"VTDecompressionSessionDecodeFrame failed: {status}"
 				)));
+			}
+			if keyframe {
+				self.awaiting_keyframe = false;
 			}
 			Some(sample_time)
 		};
@@ -690,6 +741,66 @@ mod tests {
 			logs_contain("hardware=Some("),
 			"the session did not report hardware use"
 		);
+	}
+
+	/// A session VideoToolbox gave up, as iOS does to an app in the background,
+	/// opens again, and pictures resume at the next keyframe rather than failing
+	/// until the player gives the rendition up.
+	#[test]
+	#[tracing_test::traced_test]
+	fn a_dropped_session_opens_again_at_the_next_keyframe() {
+		use crate::frame::I420;
+		for (encoding, codec) in [
+			(crate::encode::Codec::H264, Codec::H264),
+			(crate::encode::Codec::H265, Codec::H265),
+		] {
+			let config = crate::encode::Config {
+				codec: encoding,
+				..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let mut encoder = crate::encode::backend::open(&config).unwrap();
+			let size = config.size();
+			let units: Vec<_> = (0..5u64)
+				.map(|index| {
+					let frame = Frame::new(
+						Timestamp::from_micros(index * 33_333).unwrap(),
+						Surface::I420(I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap()),
+					);
+					let mut packets = encoder.encode_all(&frame, index == 3).unwrap();
+					assert_eq!(packets.len(), 1, "{codec:?}");
+					packets.remove(0)
+				})
+				.collect();
+			let keyframes: Vec<bool> = units.iter().map(|unit| unit.keyframe).collect();
+			assert_eq!(keyframes, [true, false, false, true, false], "{codec:?}");
+
+			let mut decoder = VideoToolbox::new(&codec.into()).unwrap();
+			let pictures = |decoder: &mut VideoToolbox, unit: &crate::encode::Encoded| {
+				decoder
+					.decode(unit.payload.clone(), unit.timestamp, unit.keyframe)
+					.unwrap();
+				let mut count = 0;
+				while decoder.receive().unwrap().is_some() {
+					count += 1;
+				}
+				count
+			};
+			assert_eq!(pictures(&mut decoder, &units[0]), 1, "{codec:?}");
+			assert_eq!(pictures(&mut decoder, &units[1]), 1, "{codec:?}");
+			unsafe { decoder.session.as_ref().unwrap().session.invalidate() };
+			assert_eq!(
+				pictures(&mut decoder, &units[2]),
+				0,
+				"{codec:?}: a delta decoded without its references"
+			);
+			assert!(logs_contain("dropped the decoder session"));
+			assert_eq!(
+				pictures(&mut decoder, &units[3]),
+				1,
+				"{codec:?}: the keyframe did not resume pictures"
+			);
+			assert_eq!(pictures(&mut decoder, &units[4]), 1, "{codec:?}");
+		}
 	}
 
 	#[test]
