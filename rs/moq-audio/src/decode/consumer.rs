@@ -3302,10 +3302,11 @@ mod tests {
 		Undeclared,
 	}
 
-	/// Writes one LiquidCodec-like packet per 80 ms group for each frame value, leaving out
-	/// the packets `lost` names (and declaring their groups skipped when `declared`), then
-	/// reads the whole track back: each frame's stamp in microseconds and its first sample,
-	/// the gaps, and the losses the consumer counted.
+	/// Writes one LiquidCodec-like packet per 80 ms group for each frame value, each carrying
+	/// copies of up to `copies` frames before it, leaving out the packets `lost` names (and
+	/// declaring their groups skipped when `declared`), then reads the whole track back: each
+	/// frame's stamp in microseconds and its first sample, the gaps, and the losses the
+	/// consumer counted.
 	#[allow(
 		clippy::await_holding_lock,
 		reason = "the codec registry is process-global, so the test holds it for the whole read"
@@ -3315,10 +3316,11 @@ mod tests {
 		lost: &[usize],
 		loss: Lost,
 		recover: Option<bool>,
+		copies: usize,
 	) -> (Vec<(u128, f32, usize)>, usize, Losses, Duration) {
 		use crate::external::{self, test_codec};
 		let _guard = test_codec::LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-		external::register_liquid(Some(std::sync::Arc::new(test_codec::Redundant)));
+		external::register_liquid(Some(std::sync::Arc::new(test_codec::Redundant(copies))));
 
 		let input = Input::new(24_000, Layout::Mono);
 		let mut encoder = Encoder::new(&EncodeConfig::from_input(crate::encode::Codec::Liquid, &input)).unwrap();
@@ -3424,12 +3426,17 @@ mod tests {
 
 	/// A single lost packet is rebuilt exactly from the copy the next packet carries, at its
 	/// own place in the timeline, with no gap: whether the container declares the loss or the
-	/// stamps alone show it.
+	/// stamps alone show it, and however many copies packets carry.
 	#[tokio::test(start_paused = true)]
 	async fn a_lost_packet_is_rebuilt_from_the_next() {
-		for loss in [Lost::Stamps, Lost::Declared, Lost::Undeclared] {
+		for (loss, copies) in [
+			(Lost::Stamps, 1),
+			(Lost::Declared, 1),
+			(Lost::Undeclared, 1),
+			(Lost::Undeclared, 3),
+		] {
 			let values = ramp(6);
-			let (frames, gaps, losses, delay) = redundant_track(&values, &[2], loss, None).await;
+			let (frames, gaps, losses, delay) = redundant_track(&values, &[2], loss, None, copies).await;
 			assert_eq!(gaps, 0, "loss={loss:?}: {frames:?}");
 			assert_eq!(losses.recovered, 1, "loss={loss:?}");
 			assert_eq!(losses.concealed, 0);
@@ -3445,12 +3452,12 @@ mod tests {
 		}
 	}
 
-	/// In a burst of two, only the packet right before the next one has a copy, so the first
-	/// is concealed and the second rebuilt.
+	/// With one copy per packet, only the packet right before the next one has a copy, so in a
+	/// burst of two the first is concealed and the second rebuilt.
 	#[tokio::test(start_paused = true)]
 	async fn a_burst_conceals_all_but_the_last() {
 		let values = ramp(7);
-		let (frames, gaps, losses, _) = redundant_track(&values, &[2, 3], Lost::Undeclared, None).await;
+		let (frames, gaps, losses, _) = redundant_track(&values, &[2, 3], Lost::Undeclared, None, 1).await;
 		assert_eq!(gaps, 0, "{frames:?}");
 		assert_eq!((losses.recovered, losses.concealed), (1, 1));
 		let decoded: Vec<f32> = frames.iter().map(|frame| frame.1).collect();
@@ -3462,17 +3469,41 @@ mod tests {
 		assert_eq!(stamps, want, "frames moved off the timeline");
 	}
 
+	/// With three copies per packet, a burst of up to three is rebuilt whole, each frame from
+	/// its own copy at its own place; in a longer one only the frames past the copies are
+	/// concealed.
+	#[tokio::test(start_paused = true)]
+	async fn deeper_copies_rebuild_a_burst() {
+		let values = ramp(9);
+		let (frames, gaps, losses, _) = redundant_track(&values, &[2, 3, 4], Lost::Undeclared, None, 3).await;
+		assert_eq!(gaps, 0, "{frames:?}");
+		assert_eq!((losses.recovered, losses.concealed), (3, 0));
+		let decoded: Vec<f32> = frames.iter().map(|frame| frame.1).collect();
+		assert!(close(&decoded, &values), "{decoded:?}");
+		let stamps: Vec<u128> = frames.iter().skip(1).map(|frame| frame.0).collect();
+		let want: Vec<u128> = (1..9).map(|index| index * 80_000 - 20_000).collect();
+		assert_eq!(stamps, want, "frames moved off the timeline");
+
+		let (frames, gaps, losses, _) = redundant_track(&values, &[2, 3, 4, 5], Lost::Undeclared, None, 3).await;
+		assert_eq!(gaps, 0, "{frames:?}");
+		assert_eq!((losses.recovered, losses.concealed), (3, 1));
+		let decoded: Vec<f32> = frames.iter().map(|frame| frame.1).collect();
+		let mut expected = values.clone();
+		expected[2] = crate::external::test_codec::CONCEALED;
+		assert!(close(&decoded, &expected), "{decoded:?}");
+	}
+
 	/// A hole longer than the codec bridges is still a gap, and so is any hole when the
 	/// caller turns recovery off.
 	#[tokio::test(start_paused = true)]
 	async fn long_holes_and_opting_out_keep_the_gap() {
 		let values = ramp(20);
 		let lost: Vec<usize> = (2..16).collect();
-		let (_, gaps, losses, _) = redundant_track(&values, &lost, Lost::Undeclared, None).await;
+		let (_, gaps, losses, _) = redundant_track(&values, &lost, Lost::Undeclared, None, 3).await;
 		assert_eq!(gaps, 1);
 		assert_eq!((losses.recovered, losses.concealed, losses.gaps), (0, 0, 1));
 
-		let (frames, gaps, losses, delay) = redundant_track(&ramp(6), &[2], Lost::Undeclared, Some(false)).await;
+		let (frames, gaps, losses, delay) = redundant_track(&ramp(6), &[2], Lost::Undeclared, Some(false), 3).await;
 		assert_eq!(gaps, 1, "{frames:?}");
 		assert_eq!(losses, Losses::default());
 		assert_eq!(delay, Duration::ZERO);

@@ -82,8 +82,8 @@ impl Backend for Liquid {
 		Ok(())
 	}
 
-	/// A packet carries the previous frame too, so one lost packet is rebuilt from the
-	/// next once it arrives: one 80 ms frame of look-ahead.
+	/// A packet carries copies of the frames before it, so the lost packets right before
+	/// one are rebuilt once it arrives: one 80 ms frame of look-ahead, however many copies.
 	fn recovery(&self) -> Option<crate::decode::Recovery> {
 		Some(crate::decode::Recovery::new(
 			FRAME,
@@ -96,8 +96,10 @@ impl Backend for Liquid {
 		let next = next.filter(|packet| !packet.is_empty());
 		let samples = self.inner.recover(next, frames_to_next);
 		self.push(samples)?;
-		// The implementation rebuilds the frame right before a packet from its copy.
-		Ok(next.is_some() && frames_to_next == 1)
+		// The implementation rebuilds a frame from the copy `next` carries: a packet of
+		// `k` frames' bytes holds copies of the `k - 1` frames before it.
+		Ok(frames_to_next >= 1
+			&& next.is_some_and(|packet| packet.len() / external::liquid::FRAME_BYTES > frames_to_next))
 	}
 
 	fn sample_rate(&self) -> u32 {
