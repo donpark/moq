@@ -9,7 +9,10 @@
 //! The contract is one packet per frame in both directions: an encoder takes
 //! exactly [`liquid::FRAME_SIZE`] mono samples at [`liquid::SAMPLE_RATE`] and
 //! returns one packet; a decoder turns one packet back into exactly
-//! [`liquid::FRAME_SIZE`] samples. Packet bytes are opaque here.
+//! [`liquid::FRAME_SIZE`] samples. Packet bytes are opaque here, except their
+//! length: a packet holds its frame's codes followed by copies of the frames
+//! before it, newest first, [`liquid::FRAME_BYTES`] each, so its length says how
+//! many lost frames right before it it can rebuild.
 
 use std::sync::{Arc, RwLock};
 
@@ -24,6 +27,10 @@ pub mod liquid {
 	pub const ENCODER_DELAY: usize = 480;
 	/// Decoder priming in samples, trimmed from the start of the decoded stream.
 	pub const DECODER_DELAY: usize = 480;
+	/// Bytes of one frame's codes. A packet is its frame's followed by copies of
+	/// the frames before it, newest first: 17 bytes carries none, 34 the previous
+	/// frame, 68 the three before it.
+	pub const FRAME_BYTES: usize = 17;
 }
 
 /// One encoder stream.
@@ -121,44 +128,56 @@ pub(crate) mod test_codec {
 		}
 	}
 
-	/// A stand-in with LiquidCodec's redundancy: a packet is the frame's mean and the
-	/// previous frame's mean, 4 bytes each. Decoding yields a constant frame of the mean;
-	/// recovering the frame right before a packet yields that packet's copy, and anything
-	/// else yields [`CONCEALED`].
-	pub struct Redundant;
+	/// A stand-in with LiquidCodec's packet layout: a frame is its mean as 4 bytes padded to
+	/// [`liquid::FRAME_BYTES`], and a packet carries copies of up to `.0` frames before it,
+	/// newest first. Decoding yields a constant frame of the mean; recovering a frame the next
+	/// packet carries a copy of yields that copy, and anything else yields [`CONCEALED`].
+	pub struct Redundant(pub usize);
 	/// The value a [`Redundant`] decoder conceals with.
 	pub const CONCEALED: f32 = 7.0;
 	struct RedEnc {
-		prev: f32,
+		copies: usize,
+		/// The frames before the next one, newest first.
+		history: std::collections::VecDeque<[u8; liquid::FRAME_BYTES]>,
 	}
 	struct RedDec;
 
+	fn mean_of(frame: &[u8]) -> f32 {
+		f32::from_le_bytes(frame[..4].try_into().unwrap())
+	}
+
 	impl ExternalEncoder for RedEnc {
 		fn encode(&mut self, pcm: &[f32]) -> Result<Vec<u8>, String> {
-			let mean = pcm.iter().sum::<f32>() / pcm.len() as f32;
-			let mut packet = mean.to_le_bytes().to_vec();
-			packet.extend_from_slice(&self.prev.to_le_bytes());
-			self.prev = mean;
+			let mut frame = [0u8; liquid::FRAME_BYTES];
+			frame[..4].copy_from_slice(&(pcm.iter().sum::<f32>() / pcm.len() as f32).to_le_bytes());
+			let mut packet = frame.to_vec();
+			for copy in &self.history {
+				packet.extend_from_slice(copy);
+			}
+			self.history.push_front(frame);
+			self.history.truncate(self.copies);
 			Ok(packet)
 		}
 		fn reset(&mut self) {
-			self.prev = 0.0;
+			self.history.clear();
 		}
 		fn bitrate(&self) -> u64 {
-			800
+			((1 + self.copies) * liquid::FRAME_BYTES * 8 * 1000 / 80) as u64
 		}
 	}
 
 	impl ExternalDecoder for RedDec {
 		fn decode(&mut self, packet: &[u8]) -> Result<Vec<f32>, String> {
-			let bytes: [u8; 4] = packet[..4].try_into().map_err(|_| "bad packet".to_string())?;
-			Ok(vec![f32::from_le_bytes(bytes); liquid::FRAME_SIZE])
+			if packet.len() < liquid::FRAME_BYTES {
+				return Err("bad packet".to_string());
+			}
+			Ok(vec![mean_of(packet); liquid::FRAME_SIZE])
 		}
 		fn recover(&mut self, next: Option<&[u8]>, frames_to_next: usize) -> Result<Vec<f32>, String> {
+			let at = frames_to_next * liquid::FRAME_BYTES;
 			match next {
-				Some(next) if frames_to_next == 1 && next.len() == 8 => {
-					let bytes: [u8; 4] = next[4..].try_into().unwrap();
-					Ok(vec![f32::from_le_bytes(bytes); liquid::FRAME_SIZE])
+				Some(next) if frames_to_next >= 1 && next.len() >= at + liquid::FRAME_BYTES => {
+					Ok(vec![mean_of(&next[at..]); liquid::FRAME_SIZE])
 				}
 				_ => Ok(vec![CONCEALED; liquid::FRAME_SIZE]),
 			}
@@ -168,7 +187,10 @@ pub(crate) mod test_codec {
 
 	impl ExternalCodec for Redundant {
 		fn encoder(&self) -> Result<Box<dyn ExternalEncoder>, String> {
-			Ok(Box::new(RedEnc { prev: 0.0 }))
+			Ok(Box::new(RedEnc {
+				copies: self.0,
+				history: std::collections::VecDeque::new(),
+			}))
 		}
 		fn decoder(&self) -> Result<Box<dyn ExternalDecoder>, String> {
 			Ok(Box::new(RedDec))
