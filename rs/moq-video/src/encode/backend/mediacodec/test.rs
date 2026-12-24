@@ -24,3 +24,12 @@ fn the_qp_bounds_reach_the_format() {
 		assert_eq!(format.i32(KEY_VIDEO_QP_MAX), qp.max.map(i32::from), "{qp:?}");
 	}
 }
+
+/// `low-latency` is a decoder's key, and an OMX encoder that is given it does
+/// not open at all.
+#[test]
+fn the_format_has_no_decoder_only_key() {
+	let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+	let format = encoder_format(&config, MIME_H264).unwrap();
+	assert_eq!(format.i32("low-latency"), None);
+}
