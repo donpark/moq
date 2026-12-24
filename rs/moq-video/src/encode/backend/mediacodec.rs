@@ -70,7 +70,6 @@ const KEY_COLOR_TRANSFER: &str = "color-transfer";
 const KEY_COLOR_RANGE: &str = "color-range";
 const KEY_I_FRAME_INTERVAL: &str = "i-frame-interval";
 const KEY_LATENCY: &str = "latency";
-const KEY_LOW_LATENCY: &str = "low-latency";
 const KEY_MAX_B_FRAMES: &str = "max-bframes";
 const KEY_PRIORITY: &str = "priority";
 const KEY_REQUEST_SYNC_FRAME: &str = "request-sync";
@@ -518,7 +517,7 @@ impl Backend for MediaCodec {
 			(None, None) => String::new(),
 		};
 		Applied::unconfirmed(format!(
-			"low-latency and no-B-frame hints requested, unconfirmed; CBR{qp}"
+			"one-frame latency and no-B-frame hints requested, unconfirmed; CBR{qp}"
 		))
 	}
 }
@@ -573,9 +572,10 @@ fn encoder_format(config: &Config, mime: &str) -> Result<MediaFormat, Error> {
 	// Ask for the shortest pipeline the device offers: output a frame after
 	// input, and no B-frames, whose reorder delay a live track has no use for.
 	// Both are hints an older device drops, which is why `flush` still drains the
-	// tail properly rather than assuming there is never one.
+	// tail properly rather than assuming there is never one. `low-latency` is not
+	// among them: that key is for decoders, and an OMX encoder refuses the whole
+	// format over it (`ACodec`: "encoder does not support low-latency").
 	format.set_i32(KEY_LATENCY, 1);
-	format.set_i32(KEY_LOW_LATENCY, 1);
 	format.set_i32(KEY_MAX_B_FRAMES, 0);
 	// Quantizer bounds are requests too: a codec may ignore them, and none
 	// reports whether it did.
@@ -835,6 +835,15 @@ mod tests {
 			assert_eq!(format.i32(KEY_VIDEO_QP_MIN), floor.map(i32::from), "{qp:?}");
 			assert_eq!(format.i32(KEY_VIDEO_QP_MAX), qp.max.map(i32::from), "{qp:?}");
 		}
+	}
+
+	/// `low-latency` is a decoder's key, and an OMX encoder that is given it does
+	/// not open at all.
+	#[test]
+	fn the_format_has_no_decoder_only_key() {
+		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		let format = encoder_format(&config, MIME_H264).unwrap();
+		assert_eq!(format.i32("low-latency"), None);
 	}
 
 	/// A ceiling sharpens a still, detailed picture's periodic keyframe on a
