@@ -81,8 +81,10 @@ const DEFAULT_SIZE: (i32, i32) = (1920, 1080);
 /// It has to cover the decoder's reference pictures (4 or so for H.264), the
 /// consumer's playout buffer, and whatever is in flight between them; anything
 /// less and the decoder stalls waiting for a slot that a consumer holding two
-/// frames could have freed.
-const QUEUE_DEPTH: i32 = 8;
+/// frames could have freed. A quarter of a second of 30 fps held for the sound
+/// is 8, and a consumer that draws the buffers themselves holds three more: the
+/// newest, the one being drawn, and the one the GPU still reads.
+const QUEUE_DEPTH: i32 = 12;
 
 /// How long to wait for a free input buffer on each round.
 const INPUT_TIMEOUT: Duration = Duration::from_millis(10);
