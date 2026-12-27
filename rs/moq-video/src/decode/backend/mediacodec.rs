@@ -25,7 +25,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use moq_net::Timestamp;
@@ -91,10 +91,18 @@ const QUEUE_DEPTH: i32 = 12;
 /// again.
 const INPUT_POLL: Duration = Duration::from_millis(10);
 
-/// Poll for decoded pictures without waiting. [`MediaCodec::decode`] drains on
-/// both sides of every submission, so a picture that is not ready yet is
-/// collected on the next access unit rather than waited for here.
+/// Poll for decoded pictures without waiting, for what an earlier access unit
+/// left.
 const OUTPUT_TIMEOUT: Duration = Duration::ZERO;
+
+/// How long [`MediaCodec::decode`] waits for the picture of the access unit it
+/// just submitted.
+///
+/// Left to the next access unit, every picture came out a frame interval late,
+/// and the last one before the stream pauses as late as the pause was long. A
+/// decoder slower than this, or one that holds pictures back, is collected on
+/// the next access unit as before, so 30 fps stays within its interval.
+const PICTURE_WAIT: Duration = Duration::from_millis(20);
 
 /// How long each round of an end-of-stream drain waits for codec output or a
 /// rendered image.
@@ -133,6 +141,10 @@ pub(crate) struct MediaCodec {
 	ready: VecDeque<Frame>,
 	/// Every picture lost since open, which no flush resets.
 	lost: u64,
+	/// The time, as the codec carries it, of the newest picture acquired.
+	newest: Option<u64>,
+	/// When the last access unit went in, and its time.
+	fed: Option<(Instant, u64)>,
 }
 
 /// Where the codec's input stands between flushes.
@@ -255,6 +267,8 @@ impl MediaCodec {
 			submitted: Submitted::new(codec),
 			ready: VecDeque::new(),
 			lost: 0,
+			newest: None,
+			fed: None,
 		}))
 	}
 
@@ -262,8 +276,9 @@ impl MediaCodec {
 	///
 	/// Waits for a buffer rather than dropping the access unit when the codec has
 	/// none free: a decoder that skips one produces a broken picture until the
-	/// next keyframe, which is a far worse trade than the wait.
-	fn submit(&mut self, access_unit: &[u8], timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
+	/// next keyframe, which is a far worse trade than the wait. Returns the time
+	/// the codec carries the access unit by.
+	fn submit(&mut self, access_unit: &[u8], timestamp: Timestamp, keyframe: bool) -> Result<u64, Error> {
 		let time = self.submitted.key(timestamp)?;
 
 		let mut stall = Stall::new(STUCK);
@@ -309,7 +324,7 @@ impl MediaCodec {
 				DequeuedInputBufferResult::TryAgainLater => false,
 			};
 			if queued {
-				return Ok(());
+				return Ok(time);
 			}
 
 			// Every input buffer is still with the codec; collecting its output is
@@ -328,46 +343,83 @@ impl MediaCodec {
 	fn drain(&mut self, timeout: Duration) -> Result<Drained, Error> {
 		let mut drained = Drained::Nothing;
 		loop {
-			let ended = match self
-				.codec
-				.dequeue_output_buffer(timeout)
-				.map_err(|e| codec_err("dequeue an output buffer", e))?
-			{
-				DequeuedOutputBufferInfoResult::Buffer(buffer) => {
-					let info = *buffer.info();
-					// Never `OutputBuffer::buffer`: a codec configured with a surface has
-					// no CPU-visible output buffer, and asking for one panics. An empty
-					// buffer is the codec's own marker rather than a picture, and a
-					// codec-config one is the parameter sets echoed back.
-					let render = info.flags() & FLAG_CODEC_CONFIG == 0 && info.size() > 0;
-					self.codec
-						.release_output_buffer(buffer, render)
-						.map_err(|e| codec_err("release an output buffer", e))?;
-					if render {
-						self.pending_images += 1;
-					}
-					info.flags() & FLAG_END_OF_STREAM != 0
-				}
-				DequeuedOutputBufferInfoResult::TryAgainLater => {
-					self.collect()?;
-					return Ok(drained);
-				}
-				// The stream's geometry is read off each image rather than off the
-				// format, and the parameter sets are inline, so neither of these
-				// changes anything here.
-				DequeuedOutputBufferInfoResult::OutputFormatChanged
-				| DequeuedOutputBufferInfoResult::OutputBuffersChanged => false,
-			};
-
+			let rendered = self.render(timeout)?;
 			// Eagerly, because releasing for rendering queues the picture into the
 			// reader before it returns, so the image is normally there already and
 			// waiting for the next access unit would add a frame of latency.
 			self.collect()?;
-			if ended {
-				return Ok(Drained::Ended);
+			match rendered {
+				Drained::Nothing => return Ok(drained),
+				Drained::Output => {}
+				Drained::Ended => return Ok(Drained::Ended),
 			}
 			drained = Drained::Output;
 		}
+	}
+
+	/// Wait for the picture of the access unit that went in as `time`, for at
+	/// most [`PICTURE_WAIT`] in all.
+	fn settle(&mut self, time: u64) -> Result<(), Error> {
+		let begun = Instant::now();
+		// Not while catching up: a codec that is fed ahead of its output gets
+		// through a backlog faster than one that is asked for a picture at a time.
+		let behind = self.fed.replace((begun, time)).is_some_and(|(at, before)| {
+			begun.duration_since(at) < Duration::from_micros(time.saturating_sub(before)) / 2
+		});
+		if behind {
+			return self.drain(OUTPUT_TIMEOUT).map(drop);
+		}
+		// Nor while a consumer holds every image: the picture has nowhere to go.
+		while self.newest != Some(time) && !self.stalled {
+			let left = PICTURE_WAIT.saturating_sub(begun.elapsed());
+			if self.pending_images == 0 {
+				self.render(left)?;
+			}
+			// Read before looking, or a picture that lands in between is waited for
+			// in vain.
+			let seen = self.images.current();
+			self.collect()?;
+			if left.is_zero() {
+				break;
+			}
+			if self.pending_images > 0 && !self.stalled {
+				self.images.wait(seen, PICTURE_WAIT.saturating_sub(begun.elapsed()));
+			}
+		}
+		Ok(())
+	}
+
+	/// Take one output buffer from the codec, waiting up to `timeout` for it, and
+	/// send its picture to the reader.
+	fn render(&mut self, timeout: Duration) -> Result<Drained, Error> {
+		let ended = match self
+			.codec
+			.dequeue_output_buffer(timeout)
+			.map_err(|e| codec_err("dequeue an output buffer", e))?
+		{
+			DequeuedOutputBufferInfoResult::Buffer(buffer) => {
+				let info = *buffer.info();
+				// Never `OutputBuffer::buffer`: a codec configured with a surface has
+				// no CPU-visible output buffer, and asking for one panics. An empty
+				// buffer is the codec's own marker rather than a picture, and a
+				// codec-config one is the parameter sets echoed back.
+				let render = info.flags() & FLAG_CODEC_CONFIG == 0 && info.size() > 0;
+				self.codec
+					.release_output_buffer(buffer, render)
+					.map_err(|e| codec_err("release an output buffer", e))?;
+				if render {
+					self.pending_images += 1;
+				}
+				info.flags() & FLAG_END_OF_STREAM != 0
+			}
+			DequeuedOutputBufferInfoResult::TryAgainLater => return Ok(Drained::Nothing),
+			// The stream's geometry is read off each image rather than off the
+			// format, and the parameter sets are inline, so neither of these
+			// changes anything here.
+			DequeuedOutputBufferInfoResult::OutputFormatChanged
+			| DequeuedOutputBufferInfoResult::OutputBuffersChanged => false,
+		};
+		Ok(if ended { Drained::Ended } else { Drained::Output })
 	}
 
 	/// Acquire every rendered picture the reader has ready.
@@ -388,7 +440,9 @@ impl MediaCodec {
 						.map_err(|e| reader_err("read an image's timestamp", e))?;
 					// The codec's microseconds, scaled to nanoseconds, name the access
 					// unit whose exact timestamp the picture gets back.
-					let timestamp = self.submitted.restore(nanos.max(0) as u64 / 1_000)?;
+					let time = nanos.max(0) as u64 / 1_000;
+					let timestamp = self.submitted.restore(time)?;
+					self.newest = Some(time);
 					let (left, top, width, height) = image_size(&image)?;
 					let buffer = HardwareBuffer::new(self.reader.clone(), image, left, top, width, height)?;
 					self.ready
@@ -511,13 +565,13 @@ impl Backend for MediaCodec {
 		let decoded = self
 			.drain(OUTPUT_TIMEOUT)
 			.and_then(|_| self.submit(&access_unit, timestamp, keyframe))
-			.and_then(|()| self.drain(OUTPUT_TIMEOUT));
+			.and_then(|time| self.settle(time));
 		if decoded.is_err() {
 			// The codec itself may be gone, as when the system reclaims it. A flush
 			// finds that out only if it drains, which an idle codec skips.
 			self.input = Input::Fed;
 		}
-		decoded.map(|_| ())
+		decoded
 	}
 
 	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
@@ -540,6 +594,8 @@ impl Backend for MediaCodec {
 		// owed any more.
 		self.pending_images = 0;
 		self.submitted.clear();
+		self.newest = None;
+		self.fed = None;
 		if let Err(err) = self.codec.flush() {
 			self.input = Input::Failed;
 			return Err(codec_err("flush", err));

@@ -34,7 +34,7 @@
 
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use moq_net::Timestamp;
@@ -114,11 +114,17 @@ const FLAG_END_OF_STREAM: u32 = 4;
 /// but output that readies while waiting can be delayed by up to this much.
 const INPUT_POLL: Duration = Duration::from_millis(10);
 
-/// Poll for finished output without waiting. [`MediaCodec::encode`] drains on
-/// both sides of every submission, so output that isn't ready yet is collected
-/// on the next frame; blocking here would spend most of a frame interval waiting
-/// for a picture the codec hasn't started.
+/// Poll for finished output without waiting, for what an earlier frame left.
 const OUTPUT_TIMEOUT: Duration = Duration::ZERO;
+
+/// How long [`MediaCodec::encode`] waits for the frame it just submitted.
+///
+/// Left to the next submission, every access unit went out a frame interval
+/// late, and the last one before a source pauses (a camera changing sides) as
+/// late as the pause was long. A viewer sees that as a skip in the timeline. An
+/// encoder slower than this, or one that pipelines, is collected on the next
+/// frame as before, so 30 fps stays within its interval.
+const FRAME_WAIT: Duration = Duration::from_millis(20);
 
 /// How long each round of a tail drain waits for the next access unit.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
@@ -295,53 +301,80 @@ impl MediaCodec {
 	/// round. Only [`Drained::Ended`] says the tail is out rather than still
 	/// coming.
 	fn drain(&mut self, timeout: Duration) -> Result<Drained, Error> {
-		let codec = self.session.codec()?;
 		let mut drained = Drained::Nothing;
 		loop {
-			let taken = match codec
-				.dequeue_output_buffer(timeout)
-				.map_err(|e| codec_err("dequeue an output buffer", e))?
-			{
-				DequeuedOutputBufferInfoResult::Buffer(buffer) => {
-					let info = *buffer.info();
-					let unit = access_unit(&buffer, &info);
-					// Released before anything else can fail: the slot belongs to the
-					// codec, and an early return still holding it would starve encoding.
-					codec
-						.release_output_buffer(buffer, false)
-						.map_err(|e| codec_err("release an output buffer", e))?;
-					Some((info, unit))
-				}
-				DequeuedOutputBufferInfoResult::TryAgainLater => return Ok(drained),
-				// A codec revising its output format or rotating its buffer set says
-				// nothing about the bitstream: the parameter sets arrive as a
-				// codec-config buffer either way.
-				DequeuedOutputBufferInfoResult::OutputFormatChanged
-				| DequeuedOutputBufferInfoResult::OutputBuffersChanged => None,
-			};
-			drained = Drained::Output;
-			let Some((info, unit)) = taken else { continue };
-
-			let flags = info.flags();
-			if flags & FLAG_CODEC_CONFIG != 0 {
-				self.parameter_sets = Some(unit);
-			} else if !unit.is_empty() {
-				let sample_time = info.presentation_time_us();
-				let timestamp = take_timestamp(&mut self.pending, &mut self.last_timestamp, sample_time);
-				let keyframe = flags & FLAG_KEY_FRAME != 0;
-				self.keyframe.observe(sample_time, keyframe);
-				let payload = if keyframe {
-					with_parameter_sets(self.parameter_sets.as_ref(), self.kind, unit)
-				} else {
-					unit
-				};
-				self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
-			}
-
-			if flags & FLAG_END_OF_STREAM != 0 {
-				return Ok(Drained::Ended);
+			match self.collect(timeout)? {
+				Drained::Nothing => return Ok(drained),
+				Drained::Output => drained = Drained::Output,
+				Drained::Ended => return Ok(Drained::Ended),
 			}
 		}
+	}
+
+	/// Queue what the codec makes of the frames it holds, for at most
+	/// [`FRAME_WAIT`] in all.
+	fn settle(&mut self) -> Result<(), Error> {
+		let begun = Instant::now();
+		while !self.pending.is_empty() {
+			let left = FRAME_WAIT.saturating_sub(begun.elapsed());
+			if let Drained::Nothing = self.collect(left)?
+				&& left.is_zero()
+			{
+				break;
+			}
+		}
+		Ok(())
+	}
+
+	/// Take one output buffer from the codec, waiting up to `timeout` for it.
+	fn collect(&mut self, timeout: Duration) -> Result<Drained, Error> {
+		let codec = self.session.codec()?;
+		let taken = match codec
+			.dequeue_output_buffer(timeout)
+			.map_err(|e| codec_err("dequeue an output buffer", e))?
+		{
+			DequeuedOutputBufferInfoResult::Buffer(buffer) => {
+				let info = *buffer.info();
+				let unit = access_unit(&buffer, &info);
+				// Released before anything else can fail: the slot belongs to the
+				// codec, and an early return still holding it would starve encoding.
+				codec
+					.release_output_buffer(buffer, false)
+					.map_err(|e| codec_err("release an output buffer", e))?;
+				Some((info, unit))
+			}
+			DequeuedOutputBufferInfoResult::TryAgainLater => return Ok(Drained::Nothing),
+			// A codec revising its output format or rotating its buffer set says
+			// nothing about the bitstream: the parameter sets arrive as a
+			// codec-config buffer either way.
+			DequeuedOutputBufferInfoResult::OutputFormatChanged
+			| DequeuedOutputBufferInfoResult::OutputBuffersChanged => None,
+		};
+		let Some((info, unit)) = taken else {
+			return Ok(Drained::Output);
+		};
+
+		let flags = info.flags();
+		if flags & FLAG_CODEC_CONFIG != 0 {
+			self.parameter_sets = Some(unit);
+		} else if !unit.is_empty() {
+			let sample_time = info.presentation_time_us();
+			let timestamp = take_timestamp(&mut self.pending, &mut self.last_timestamp, sample_time);
+			let keyframe = flags & FLAG_KEY_FRAME != 0;
+			self.keyframe.observe(sample_time, keyframe);
+			let payload = if keyframe {
+				with_parameter_sets(self.parameter_sets.as_ref(), self.kind, unit)
+			} else {
+				unit
+			};
+			self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
+		}
+
+		Ok(if flags & FLAG_END_OF_STREAM != 0 {
+			Drained::Ended
+		} else {
+			Drained::Output
+		})
 	}
 
 	/// Signal end of input and wait the codec's tail out, queueing everything it
@@ -424,8 +457,7 @@ impl Backend for MediaCodec {
 		// picked up.
 		self.drain(OUTPUT_TIMEOUT)?;
 		self.submit(frame, cut)?;
-		self.drain(OUTPUT_TIMEOUT)?;
-		Ok(())
+		self.settle()
 	}
 
 	fn receive(&mut self) -> Result<Option<Encoded>, Error> {
