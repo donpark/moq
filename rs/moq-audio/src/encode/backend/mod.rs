@@ -24,7 +24,10 @@ mod libopus;
 mod liquid;
 #[cfg(target_os = "windows")]
 mod mediafoundation;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+#[cfg(all(
+	feature = "oxideav",
+	not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
 mod oxideav_aac;
 mod pcm;
 
@@ -100,7 +103,10 @@ const PLATFORM: &[Candidate] = &[
 ];
 
 const SOFTWARE: &[Candidate] = &[
-	#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+	#[cfg(all(
+		feature = "oxideav",
+		not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+	))]
 	Candidate {
 		name: oxideav_aac::NAME,
 		codecs: &[Codec::Aac],
@@ -310,7 +316,10 @@ mod tests {
 
 	/// AAC encodes in software where no platform encoder is compiled in.
 	#[test]
-	#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+	#[cfg(all(
+		feature = "oxideav",
+		not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+	))]
 	fn aac_uses_software_without_a_platform_encoder() {
 		assert_eq!(open(&aac(Choice::Auto)).unwrap().name(), "oxideav-aac");
 	}
@@ -322,7 +331,12 @@ mod tests {
 		assert_eq!(open(&aac(Choice::Auto)).unwrap().name(), stub::NAME);
 
 		let software = open(&aac(Choice::Software));
-		if cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows")) {
+		if cfg!(any(
+			not(feature = "oxideav"),
+			target_os = "macos",
+			target_os = "ios",
+			target_os = "windows"
+		)) {
 			let err = software.err().expect("no software AAC encoder");
 			assert!(err.to_string().contains("no software aac"), "{err}");
 		} else {

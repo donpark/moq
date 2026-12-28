@@ -31,7 +31,9 @@ mod libopus;
 mod liquid;
 #[cfg(target_os = "windows")]
 mod mediafoundation;
+#[cfg(feature = "oxideav")]
 mod oxideav;
+#[cfg(feature = "oxideav")]
 mod oxideav_aac;
 mod pcm;
 mod symphonia;
@@ -173,12 +175,14 @@ const SOFTWARE: &[Candidate] = &[
 		configured: |config| symphonia::Symphonia::configuration(config).is_ok(),
 		open: symphonia::Symphonia::open,
 	},
+	#[cfg(feature = "oxideav")]
 	Candidate {
 		name: oxideav_aac::NAME,
 		supports: oxideav_aac::supports,
 		configured: |config| oxideav_aac::OxideavAac::configuration(config).is_ok(),
 		open: oxideav_aac::OxideavAac::open,
 	},
+	#[cfg(feature = "oxideav")]
 	Candidate {
 		name: oxideav::NAME,
 		supports: oxideav::supports,

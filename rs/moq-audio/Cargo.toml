@@ -26,6 +26,10 @@ ignored = ["windows-core"]
 # (`default-features = false`) per crate, which keeps cpal out of the language
 # bindings.
 default = []
+# Software HE-AAC, multichannel AAC, AC-3 and E-AC-3 decoding, and AAC encoding
+# where the platform has no encoder. Without it a track in one of these plays only
+# where the platform decodes it (AudioToolbox, Media Foundation).
+oxideav = ["dep:oxideav-aac", "dep:oxideav-ac3", "dep:oxideav-core"]
 # Built-in per-source audio filters.
 filter = ["dep:nnnoiseless"]
 # Device capture. Microphones go through cpal (pure-Rust: CoreAudio / WASAPI /
@@ -89,13 +93,13 @@ nnnoiseless = { version = "0.5.2", default-features = false, optional = true }
 # Pure-Rust AAC written from ISO/IEC 14496-3 (MIT), sharing `oxideav-core` below: the
 # software decoder for the AAC symphonia refuses (multichannel and HE-AAC), and the
 # encoder on hosts without a platform one.
-oxideav-aac = "0.2.0"
+oxideav-aac = { version = "0.2.0", optional = true }
 # Pure-Rust AC-3 and E-AC-3 decoder written from ATSC A/52 (MIT), the software
 # tier for broadcast Dolby audio on hosts without a platform decoder (Linux, and
 # Windows without a Dolby MFT). `oxideav-core` supplies the codec parameter,
 # packet, and frame types it is driven with.
-oxideav-ac3 = "0.0.13"
-oxideav-core = "0.1.44"
+oxideav-ac3 = { version = "0.0.13", optional = true }
+oxideav-core = { version = "0.1.44", optional = true }
 rand = { workspace = true }
 # Fixed-capacity SPSC rings keep buffer handoff lock-free on the capture
 # callback, and carry PCM into the playback mixer and the bus.

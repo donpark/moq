@@ -548,6 +548,7 @@ impl Remix {
 
 	/// A mix from channels feeding `input`'s speakers, in that order, into `output`,
 	/// for a codec whose channel arrangement no [`Layout`] names.
+	#[cfg(feature = "oxideav")]
 	pub(crate) fn from_speakers(input: &[Speaker], output: Layout) -> Result<Self, Error> {
 		let to = output.speakers().ok_or_else(|| {
 			Error::Unsupported(format!(

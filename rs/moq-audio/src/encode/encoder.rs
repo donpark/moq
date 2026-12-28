@@ -1166,7 +1166,10 @@ mod tests {
 
 	/// Without the stub, a host with no platform encoder opens AAC in software.
 	#[test]
-	#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+	#[cfg(all(
+		feature = "oxideav",
+		not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+	))]
 	fn aac_opens_without_a_platform_encoder() {
 		let encoder = Encoder::new(&aac(Layout::Stereo)).expect("pure-Rust AAC encoder");
 		assert_eq!(encoder.name(), "oxideav-aac");
