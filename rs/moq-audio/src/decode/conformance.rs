@@ -484,6 +484,7 @@ async fn packets(vector: &Vector) -> (hang::catalog::AudioConfig, Vec<bytes::Byt
 }
 
 /// The named vector's catalog rendition and packets, for a backend's own tests.
+#[cfg(feature = "oxideav")]
 pub(super) async fn fixture(name: &str) -> (hang::catalog::AudioConfig, Vec<bytes::Bytes>) {
 	let vector = VECTORS.iter().find(|vector| vector.name == name).expect("a vector");
 	packets(vector).await
