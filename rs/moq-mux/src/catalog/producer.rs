@@ -690,6 +690,8 @@ pub struct Producer<E: CatalogExt = ()> {
 	/// limit. Fixed at construction, so every clone and every [`Reserved`](super::Reserved)
 	/// mints tracks under one policy. See [`Config::with_max_age`].
 	max_age: Option<std::time::Duration>,
+	/// See [`Config::with_renamed_successors`].
+	renamed_successors: bool,
 	/// Connection allocator passthrough tracks claim their peak-hold bitrate on.
 	/// See [`Config::with_bandwidth`].
 	bandwidth: moq_net::bandwidth::Allocator,
@@ -712,6 +714,7 @@ impl<E: CatalogExt> Clone for Producer<E> {
 			reader: self.reader.clone(),
 			failed: self.failed.clone(),
 			max_age: self.max_age,
+			renamed_successors: self.renamed_successors,
 			bandwidth: self.bandwidth.clone(),
 			order: self.order.clone(),
 			sent: self.sent.clone(),
@@ -737,6 +740,7 @@ pub struct Config<E: CatalogExt = ()> {
 	bandwidth: moq_net::bandwidth::Allocator,
 	clock: Option<crate::Clock>,
 	estimate_wait: Option<std::time::Duration>,
+	renamed_successors: bool,
 }
 
 impl Default for Config<()> {
@@ -749,6 +753,7 @@ impl Default for Config<()> {
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
 			clock: None,
 			estimate_wait: None,
+			renamed_successors: false,
 		}
 	}
 }
@@ -767,7 +772,18 @@ impl<E: CatalogExt> Config<E> {
 			bandwidth: self.bandwidth,
 			clock: self.clock,
 			estimate_wait: self.estimate_wait,
+			renamed_successors: self.renamed_successors,
 		}
+	}
+
+	/// List the successor of a track whose decoder identity changed under the new track's name,
+	/// in place of the entry it succeeds, rather than keep the entry and move its `track`.
+	///
+	/// For viewers from before `track` could move: they read the track named after the entry, so an
+	/// entry that keeps its name leaves them on the track that ended.
+	pub fn with_renamed_successors(mut self) -> Self {
+		self.renamed_successors = true;
+		self
 	}
 
 	/// Publish with this broadcast clock instead of a fresh one.
@@ -938,6 +954,7 @@ impl<E: CatalogExt> Producer<E> {
 			reader,
 			failed,
 			max_age: config.max_age,
+			renamed_successors: config.renamed_successors,
 			bandwidth: config.bandwidth,
 			order: Default::default(),
 			sent,
@@ -1407,6 +1424,12 @@ impl<E: CatalogExt> Producer<E> {
 				return track;
 			}
 		}
+	}
+
+	/// Whether a successor track is listed under its own name. See
+	/// [`Config::with_renamed_successors`].
+	pub(super) fn renames_successors(&self) -> bool {
+		self.renamed_successors
 	}
 
 	/// Build the media [`container::Producer`](crate::container::Producer) for `track`, joining a

@@ -752,6 +752,32 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		self.catalog.fresh_track(&self.name, info)
 	}
 
+	/// Whether this rendition's successor is listed under its own name. See
+	/// [`Config::with_renamed_successors`](super::Config::with_renamed_successors).
+	pub(crate) fn renames(&self) -> bool {
+		self.catalog.renames_successors()
+	}
+
+	/// The successor of this rendition's track as a rendition of its own, named after it. Setting its
+	/// config takes this rendition out of the catalog in the same edit. `interval` carries the longest
+	/// group the old track declared or measured.
+	pub(crate) fn renamed(
+		&self,
+		container: super::hang::Wire,
+		info: moq_net::track::Info,
+		interval: Option<std::time::Duration>,
+	) -> crate::Result<crate::container::Producer<super::hang::Wire, C>> {
+		let track = self.fresh_track(info);
+		let mut rendition = Self::owned(
+			self.catalog.clone(),
+			None,
+			track.name().to_string(),
+			Some(self.name.clone()),
+		)?;
+		rendition.change = self.change;
+		self.catalog.media(track, container, rendition, None, interval)
+	}
+
 	/// Publish a decoder identity change on a fresh track while retaining this rendition ID.
 	pub(crate) fn move_track(&mut self, config: C) -> crate::Result<()> {
 		let track = config.declared_track().map(str::to_owned);

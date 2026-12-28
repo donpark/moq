@@ -46,6 +46,43 @@ fn video_reconfigure_rotates_identity_and_finishes_previous_track() {
 	assert_eq!(json["video"]["renditions"]["video"]["version"], 4);
 }
 
+/// A viewer from before `track` could move reads the track named after the entry.
+#[test]
+fn a_renamed_successor_takes_the_entry_of_the_track_it_succeeds() {
+	let _clock = mock_clock();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let policy = moq_mux::catalog::Config::default().with_renamed_successors();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, policy).unwrap();
+	let old = broadcast
+		.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let old_handle = old.clone();
+	let config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+	let mut producer = catalog.video(old, Wire::legacy(Kind::Video), config).unwrap();
+	for i in 0..40 {
+		producer.write(frame(i * 40_000)).unwrap();
+	}
+	producer.cut(None).unwrap();
+
+	for (at, codec, name) in [(40, "avc1.42c01e", "video/1"), (41, "avc1.42c01f", "video/2")] {
+		let next = hang::catalog::VideoConfig::new(codec.parse::<hang::catalog::VideoCodec>().unwrap());
+		producer.reconfigure(next).unwrap();
+		producer.write(frame(at * 40_000)).unwrap();
+
+		assert_eq!((producer.name(), producer.demand().name()), (name, name));
+		let snapshot = catalog.snapshot();
+		assert_eq!(snapshot.sync.interval, Some(Duration::from_millis(40)));
+		assert_eq!(snapshot.video.renditions.keys().collect::<Vec<_>>(), [name]);
+		let json = serde_json::to_value(&snapshot).unwrap();
+		let entry = &json["video"]["renditions"][name];
+		assert!(
+			entry.get("track").is_none() && entry.get("version").is_none(),
+			"{entry}"
+		);
+	}
+	assert!(old_handle.finished().is_some());
+}
+
 #[test]
 fn audio_reconfigure_rotates_identity_and_finishes_previous_track() {
 	let _clock = mock_clock();

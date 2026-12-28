@@ -427,6 +427,14 @@ trait Rendition<R>: Send + Sync {
 	fn measuring(&self) -> bool;
 	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement);
 	fn fresh_track(&self, info: moq_net::track::Info) -> moq_net::track::Producer;
+	fn renamed(
+		&self,
+		container: crate::catalog::hang::Wire,
+		info: moq_net::track::Info,
+		interval: Option<std::time::Duration>,
+	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>>;
+	/// Whether a successor is listed under its own name.
+	fn renames(&self) -> bool;
 	fn move_track(&mut self, config: R) -> crate::Result<()>;
 	fn join(&self, interval: Option<std::time::Duration>) -> crate::catalog::interval::Member;
 	fn estimator(&self) -> crate::catalog::Estimator;
@@ -447,6 +455,19 @@ where
 
 	fn fresh_track(&self, info: moq_net::track::Info) -> moq_net::track::Producer {
 		self.fresh_track(info)
+	}
+
+	fn renamed(
+		&self,
+		container: crate::catalog::hang::Wire,
+		info: moq_net::track::Info,
+		interval: Option<std::time::Duration>,
+	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>> {
+		self.renamed(container, info, interval)
+	}
+
+	fn renames(&self) -> bool {
+		self.renames()
 	}
 
 	fn move_track(&mut self, config: R) -> crate::Result<()> {
@@ -694,6 +715,18 @@ where
 }
 
 impl<R: crate::catalog::Published> Producer<crate::catalog::hang::Wire, R> {
+	/// Move to a successor listed under its own name.
+	fn rename(&mut self, container: crate::catalog::hang::Wire, config: R) -> crate::Result<()> {
+		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
+		let interval = self.member.as_ref().and_then(|member| member.interval());
+		let mut next = rendition.renamed(container, self.inner.info().clone(), interval)?;
+		next.buffer_duration = self.buffer_duration;
+		next.set(config)?;
+		self.finish_in_place()?;
+		*self = next;
+		Ok(())
+	}
+
 	/// Point the rendition at `track`, described by `config`, and finish the outgoing one.
 	fn succeed(
 		&mut self,
@@ -738,6 +771,9 @@ impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 		}
 		let container = crate::catalog::hang::Wire::try_from(&config)?;
 		container.writable()?;
+		if rendition.renames() {
+			return self.rename(container, config);
+		}
 		let track = rendition.fresh_track(self.inner.info().clone());
 		config.track = Some(track.name().to_string());
 		self.succeed(track, container, config)
@@ -762,6 +798,9 @@ impl Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig> {
 		}
 		let container = crate::catalog::hang::Wire::try_from(&config)?;
 		container.writable()?;
+		if rendition.renames() {
+			return self.rename(container, config);
+		}
 		let track = rendition.fresh_track(self.inner.info().clone());
 		config.track = Some(track.name().to_string());
 		self.succeed(track, container, config)
